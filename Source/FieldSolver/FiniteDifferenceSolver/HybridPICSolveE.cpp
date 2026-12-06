@@ -26,6 +26,13 @@
 
 #include <ablastr/coarsen/sample.H>
 
+#include <AMReX_Box.H>
+#include <AMReX_Geometry.H>
+#include <AMReX_IndexType.H>
+#include <AMReX_IntVect.H>
+
+#include <algorithm>
+
 using namespace amrex;
 using warpx::fields::FieldType;
 
@@ -104,8 +111,12 @@ void FiniteDifferenceSolver::CalculateCurrentAmpere (
     ablastr::fields::VectorField & Jfield,
     ablastr::fields::VectorField const& Bfield,
     [[maybe_unused]]std::array< std::unique_ptr<amrex::iMultiFab>,3 > const& eb_update_E,
-    int lev )
+    int lev, int ngrow )
 {
+#if defined(WARPX_DIM_RZ) || defined(WARPX_DIM_RCYLINDER) || defined(WARPX_DIM_RSPHERE)
+    WARPX_ALWAYS_ASSERT_WITH_MESSAGE(ngrow == 0,
+        "CalculateCurrentAmpere: ngrow > 0 is not implemented in radial geometries.");
+#endif
     // Select algorithm (The choice of algorithm is a runtime option,
     // but we compile code for each algorithm, using templates)
     if (m_fdtd_algo == ElectromagneticSolverAlgo::HybridPIC) {
@@ -124,11 +135,13 @@ void FiniteDifferenceSolver::CalculateCurrentAmpere (
     if (WarpX::grid_type == GridType::Staggered)
     {
         CalculateCurrentAmpereCartesian <CartesianYeeAlgorithm> (
-            Jfield, Bfield, eb_update_E, lev
+            Jfield, Bfield, eb_update_E, lev, ngrow
         );
     } else {
+        WARPX_ALWAYS_ASSERT_WITH_MESSAGE(ngrow == 0,
+            "CalculateCurrentAmpere: ngrow > 0 is not implemented on a collocated grid.");
         CalculateCurrentAmpereCartesian <CartesianNodalAlgorithm> (
-            Jfield, Bfield, eb_update_E, lev
+            Jfield, Bfield, eb_update_E, lev, ngrow
         );
     }
 
@@ -351,9 +364,33 @@ void FiniteDifferenceSolver::CalculateCurrentAmpereCartesian (
     ablastr::fields::VectorField& Jfield,
     ablastr::fields::VectorField const& Bfield,
     std::array< std::unique_ptr<amrex::iMultiFab>,3 > const& eb_update_E,
-    int lev
+    int lev, int ngrow
 )
 {
+    // J is needed one cell further out than the `ngrow` guard cells of E
+    // along the directions in which it is cell-centered, since it is
+    // interpolated to the nodes; the curl reads B one cell further out still.
+    if (ngrow > 0) {
+        WARPX_ALWAYS_ASSERT_WITH_MESSAGE(!EB::enabled(),
+            "CalculateCurrentAmpereCartesian: ngrow > 0 is not implemented with embedded boundaries.");
+        for (int idim = 0; idim < 3; ++idim) {
+            WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
+                Jfield[idim]->nGrowVect().allGE(amrex::IntVect(ngrow + 1)) &&
+                Bfield[idim]->nGrowVect().allGE(amrex::IntVect(ngrow + 1)),
+                "CalculateCurrentAmpereCartesian: Jfield and Bfield need ngrow+1 guard cells.");
+        }
+    }
+    amrex::Geometry const& geom = WarpX::GetInstance().Geom(lev);
+    // Guard cells of J to compute for a component of index type `ix_type`;
+    // J is always computed on at least one guard cell, also outside the domain.
+    auto const J_ngrow = [=] (amrex::IndexType ix_type) {
+        amrex::IntVect ng;
+        for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
+            ng[idim] = std::max(1, ngrow + (ix_type.cellCentered(idim) ? 1 : 0));
+        }
+        return ng;
+    };
+
     // for the profiler
     amrex::LayoutData<amrex::Real>* cost = WarpX::getCosts(lev);
 
@@ -395,10 +432,13 @@ void FiniteDifferenceSolver::CalculateCurrentAmpereCartesian (
         Real const * const AMREX_RESTRICT coefs_z = m_stencil_coefs_z.dataPtr();
         auto const n_coefs_z = static_cast<int>(m_stencil_coefs_z.size());
 
-        // Extract tileboxes for which to loop with 1 guard cell included
-        Box const& tjx = mfi.tilebox(Jfield[0]->ixType().toIntVect(), IntVect(1));
-        Box const& tjy = mfi.tilebox(Jfield[1]->ixType().toIntVect(), IntVect(1));
-        Box const& tjz = mfi.tilebox(Jfield[2]->ixType().toIntVect(), IntVect(1));
+        // Extract tileboxes for which to loop, including guard cells
+        Box const tjx = GrownTileBoxInDomain(
+            mfi, Jfield[0]->ixType(), J_ngrow(Jfield[0]->ixType()), geom, 1);
+        Box const tjy = GrownTileBoxInDomain(
+            mfi, Jfield[1]->ixType(), J_ngrow(Jfield[1]->ixType()), geom, 1);
+        Box const tjz = GrownTileBoxInDomain(
+            mfi, Jfield[2]->ixType(), J_ngrow(Jfield[2]->ixType()), geom, 1);
 
         Real const one_over_mu0 = 1._rt / PhysConst::mu0;
 
@@ -463,8 +503,12 @@ void FiniteDifferenceSolver::HybridPICSolveE (
     amrex::MultiFab const& Pefield,
     [[maybe_unused]]std::array< std::unique_ptr<amrex::iMultiFab>,3 > const& eb_update_E,
     int lev, HybridPICModel const* hybrid_model,
-    const bool solve_for_Faraday)
+    const bool solve_for_Faraday, int ngrow)
 {
+#if defined(WARPX_DIM_RZ) || defined(WARPX_DIM_RCYLINDER) || defined(WARPX_DIM_RSPHERE)
+    WARPX_ALWAYS_ASSERT_WITH_MESSAGE(ngrow == 0,
+        "HybridPICSolveE: ngrow > 0 is not implemented in radial geometries.");
+#endif
     // Select algorithm (The choice of algorithm is a runtime option,
     // but we compile code for each algorithm, using templates)
     if (m_fdtd_algo == ElectromagneticSolverAlgo::HybridPIC) {
@@ -487,12 +531,14 @@ void FiniteDifferenceSolver::HybridPICSolveE (
     {
         HybridPICSolveECartesian <CartesianYeeAlgorithm> (
             Efield, Jfield, Jifield, Bfield, rhofield, Pefield,
-            eb_update_E, lev, hybrid_model, solve_for_Faraday
+            eb_update_E, lev, hybrid_model, solve_for_Faraday, ngrow
         );
     } else {
+        WARPX_ALWAYS_ASSERT_WITH_MESSAGE(ngrow == 0,
+            "HybridPICSolveE: ngrow > 0 is not implemented on a collocated grid.");
         HybridPICSolveECartesian <CartesianNodalAlgorithm> (
             Efield, Jfield, Jifield, Bfield, rhofield, Pefield,
-            eb_update_E, lev, hybrid_model, solve_for_Faraday
+            eb_update_E, lev, hybrid_model, solve_for_Faraday, ngrow
         );
     }
 #endif
@@ -1020,7 +1066,7 @@ void FiniteDifferenceSolver::HybridPICSolveECartesian (
     amrex::MultiFab const& Pefield,
     std::array< std::unique_ptr<amrex::iMultiFab>,3 > const& eb_update_E,
     int lev, HybridPICModel const* hybrid_model,
-    const bool solve_for_Faraday )
+    const bool solve_for_Faraday, int ngrow )
 {
     // for the profiler
     amrex::LayoutData<amrex::Real>* cost = WarpX::getCosts(lev);
@@ -1063,6 +1109,41 @@ void FiniteDifferenceSolver::HybridPICSolveECartesian (
         Efield_external = warpx.m_fields.get_alldirs(FieldType::hybrid_E_fp_external, 0); // lev=0
     }
 
+    // Updating E on `ngrow` guard cells reads the other fields one cell
+    // further out (interpolation to and from the nodes, the gradient of P_e,
+    // the vacuum-seam decision). The terms that are not available on guard
+    // cells are excluded.
+    if (ngrow > 0) {
+        WARPX_ALWAYS_ASSERT_WITH_MESSAGE(!EB::enabled(),
+            "HybridPICSolveECartesian: ngrow > 0 is not implemented with embedded boundaries.");
+        WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
+            !(include_hyper_resistivity_term && solve_for_Faraday),
+            "HybridPICSolveECartesian: ngrow > 0 is not implemented with hyper-resistivity.");
+        WARPX_ALWAYS_ASSERT_WITH_MESSAGE(!hybrid_model->m_has_per_species_eta,
+            "HybridPICSolveECartesian: ngrow > 0 is not implemented with per-species resistivity.");
+        amrex::IntVect const ng(ngrow);
+        WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
+            rhofield.nGrowVect().allGE(ng + 1) && Pefield.nGrowVect().allGE(ng + 1),
+            "HybridPICSolveECartesian: rhofield and Pefield need ngrow+1 guard cells.");
+        for (int idim = 0; idim < 3; ++idim) {
+            WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
+                Efield[idim]->nGrowVect().allGE(ng) &&
+                Jfield[idim]->nGrowVect().allGE(ng + 1) &&
+                Jifield[idim]->nGrowVect().allGE(ng + 1) &&
+                Bfield[idim]->nGrowVect().allGE(ng + 1),
+                "HybridPICSolveECartesian: Efield needs ngrow guard cells, "
+                "Jfield, Jifield and Bfield need ngrow+1.");
+            if (include_external_fields) {
+                WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
+                    Efield_external[idim]->nGrowVect().allGE(ng) &&
+                    Bfield_external[idim]->nGrowVect().allGE(ng + 1),
+                    "HybridPICSolveECartesian: the external E and B fields need "
+                    "ngrow and ngrow+1 guard cells.");
+            }
+        }
+    }
+    amrex::Geometry const& geom = warpx.Geom(lev);
+
     // Index type required for interpolating fields from their respective
     // staggering to the Ex, Ey, Ez locations
     amrex::GpuArray<int, 3> const& Ex_stag = hybrid_model->Ex_IndexType;
@@ -1090,11 +1171,11 @@ void FiniteDifferenceSolver::HybridPICSolveECartesian (
     // Create a temporary multifab to hold the nodal E-field values
     // Note the multifab has 3 values for Ex, Ey and Ez which we can do here
     // since all three components will be calculated on the same grid.
-    // Also note that enE_nodal_mf does not need to have any guard cells since
-    // these values will be interpolated to the Yee mesh which is contained
-    // by the nodal mesh.
+    // Also note that enE_nodal_mf only needs as many guard cells as E is
+    // updated on, since these values will be interpolated to the Yee mesh
+    // which is contained by the nodal mesh.
     auto const& ba = convert(rhofield.boxArray(), IntVect::TheNodeVector());
-    MultiFab enE_nodal_mf(ba, rhofield.DistributionMap(), 3, IntVect::TheZeroVector());
+    MultiFab enE_nodal_mf(ba, rhofield.DistributionMap(), 3, IntVect(ngrow));
 
     // Per-species resistive friction added to Ohm's-law E alongside
     // +eta_global J: frozen ion-drift remainder plus lagged coefficient
@@ -1140,7 +1221,9 @@ void FiniteDifferenceSolver::HybridPICSolveECartesian (
         }
 
         // Loop over the cells and update the nodal E field
-        amrex::ParallelFor(mfi.tilebox(), [=] AMREX_GPU_DEVICE (int i, int j, int k){
+        Box const tnd = GrownTileBoxInDomain(
+            mfi, enE_nodal_mf.ixType(), IntVect(ngrow), geom, 0);
+        amrex::ParallelFor(tnd, [=] AMREX_GPU_DEVICE (int i, int j, int k){
 
             // interpolate the total plasma current to a nodal grid
             auto const jx_interp = Interp(Jx, Jx_stag, nodal, coarsen, i, j, k, 0);
@@ -1247,9 +1330,10 @@ void FiniteDifferenceSolver::HybridPICSolveECartesian (
         Real const * const AMREX_RESTRICT coefs_z = m_stencil_coefs_z.dataPtr();
         auto const n_coefs_z = static_cast<int>(m_stencil_coefs_z.size());
 
-        Box const& tex  = mfi.tilebox(Efield[0]->ixType().toIntVect());
-        Box const& tey  = mfi.tilebox(Efield[1]->ixType().toIntVect());
-        Box const& tez  = mfi.tilebox(Efield[2]->ixType().toIntVect());
+        IntVect const ng(ngrow);
+        Box const tex = GrownTileBoxInDomain(mfi, Efield[0]->ixType(), ng, geom, 0);
+        Box const tey = GrownTileBoxInDomain(mfi, Efield[1]->ixType(), ng, geom, 0);
+        Box const tez = GrownTileBoxInDomain(mfi, Efield[2]->ixType(), ng, geom, 0);
 
         // Loop over the cells and update the E field
         // Ex calculation

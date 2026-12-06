@@ -111,20 +111,28 @@ public:
      *
      * \param[in] Bfield       Magnetic field from which the current is calculated.
      * \param[in] eb_update_E  Indicate in which cell J should be calculated (related to embedded boundaries).
+     * \param[in] ngrow        Number of guard cells of E that the subsequent
+     *                         HybridPICSolveE updates (see
+     *                         FiniteDifferenceSolver::CalculateCurrentAmpere).
      */
     void CalculatePlasmaCurrent (
         ablastr::fields::MultiLevelVectorField const& Bfield,
-        amrex::Vector<std::array< std::unique_ptr<amrex::iMultiFab>,3 > >& eb_update_E
+        amrex::Vector<std::array< std::unique_ptr<amrex::iMultiFab>,3 > >& eb_update_E,
+        int ngrow = 0
     ) const;
     void CalculatePlasmaCurrent (
         ablastr::fields::VectorField const& Bfield,
         std::array< std::unique_ptr<amrex::iMultiFab>,3 >& eb_update_E,
-        int lev
+        int lev,
+        int ngrow = 0
     ) const;
 
     /**
      * \brief
      * Function to update the E-field using Ohm's law (hybrid-PIC model).
+     *
+     * \param[in] ngrow Number of guard cells of E to update besides the valid
+     *                  cells (see FiniteDifferenceSolver::HybridPICSolveE).
      */
     void HybridPICSolveE (
         ablastr::fields::MultiLevelVectorField const& Efield,
@@ -132,7 +140,7 @@ public:
         ablastr::fields::MultiLevelVectorField const& Bfield,
         ablastr::fields::MultiLevelScalarField const& rhofield,
         amrex::Vector<std::array< std::unique_ptr<amrex::iMultiFab>,3 > >& eb_update_E,
-        bool solve_for_Faraday) const;
+        bool solve_for_Faraday, int ngrow = 0) const;
 
     void HybridPICSolveE (
         ablastr::fields::VectorField const& Efield,
@@ -140,7 +148,7 @@ public:
         ablastr::fields::VectorField const& Bfield,
         amrex::MultiFab const& rhofield,
         std::array< std::unique_ptr<amrex::iMultiFab>,3 >& eb_update_E,
-        int lev, bool solve_for_Faraday) const;
+        int lev, bool solve_for_Faraday, int ngrow = 0) const;
 
     void HybridPICSolveE (
         ablastr::fields::VectorField const& Efield,
@@ -148,7 +156,7 @@ public:
         ablastr::fields::VectorField const& Bfield,
         amrex::MultiFab const& rhofield,
         std::array< std::unique_ptr<amrex::iMultiFab>,3 >& eb_update_E,
-        int lev, PatchType patch_type, bool solve_for_Faraday) const;
+        int lev, PatchType patch_type, bool solve_for_Faraday, int ngrow = 0) const;
 
     void BfieldEvolve (
         ablastr::fields::MultiLevelVectorField const& Bfield,

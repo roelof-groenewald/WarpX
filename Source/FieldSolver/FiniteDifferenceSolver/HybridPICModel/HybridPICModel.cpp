@@ -692,35 +692,39 @@ void HybridPICModel::GetCurrentExternal ()
 
 void HybridPICModel::CalculatePlasmaCurrent (
     ablastr::fields::MultiLevelVectorField const& Bfield,
-    amrex::Vector<std::array< std::unique_ptr<amrex::iMultiFab>,3 > >& eb_update_E) const
+    amrex::Vector<std::array< std::unique_ptr<amrex::iMultiFab>,3 > >& eb_update_E,
+    const int ngrow) const
 {
     auto& warpx = WarpX::GetInstance();
     for (int lev = 0; lev <= warpx.finestLevel(); ++lev)
     {
-        CalculatePlasmaCurrent(Bfield[lev], eb_update_E[lev], lev);
+        CalculatePlasmaCurrent(Bfield[lev], eb_update_E[lev], lev, ngrow);
     }
 }
 
 void HybridPICModel::CalculatePlasmaCurrent (
     ablastr::fields::VectorField const& Bfield,
     std::array< std::unique_ptr<amrex::iMultiFab>,3 >& eb_update_E,
-    const int lev) const
+    const int lev, const int ngrow) const
 {
     ABLASTR_PROFILE("HybridPICModel::CalculatePlasmaCurrent()");
 
     auto& warpx = WarpX::GetInstance();
     ablastr::fields::VectorField current_fp_plasma = warpx.m_fields.get_alldirs(FieldType::hybrid_current_fp_plasma, lev);
     warpx.get_pointer_fdtd_solver_fp(lev)->CalculateCurrentAmpere(
-        current_fp_plasma, Bfield, eb_update_E, lev
+        current_fp_plasma, Bfield, eb_update_E, lev, ngrow
     );
 
     if (m_has_external_current) {
         // Subtract external current from "Ampere" current calculated above. Note
-        // we need to include 1 ghost cell since later we will interpolate the
-        // plasma current to a nodal grid.
+        // we need to include ngrow+1 ghost cells since later we will interpolate
+        // the plasma current to a nodal grid.
         ablastr::fields::VectorField current_fp_external = warpx.m_fields.get_alldirs(FieldType::hybrid_current_fp_external, lev);
         for (int i=0; i<3; i++) {
-            current_fp_plasma[i]->minus(*current_fp_external[i], 0, 1, 1);
+            WARPX_ALWAYS_ASSERT_WITH_MESSAGE(ngrow == 0 ||
+                current_fp_external[i]->nGrowVect().allGE(amrex::IntVect(ngrow + 1)),
+                "CalculatePlasmaCurrent: the external current needs ngrow+1 guard cells.");
+            current_fp_plasma[i]->minus(*current_fp_external[i], 0, 1, ngrow + 1);
         }
     }
 }
@@ -731,14 +735,14 @@ void HybridPICModel::HybridPICSolveE (
     ablastr::fields::MultiLevelVectorField const& Bfield,
     ablastr::fields::MultiLevelScalarField const& rhofield,
     amrex::Vector<std::array< std::unique_ptr<amrex::iMultiFab>,3 > >& eb_update_E,
-    const bool solve_for_Faraday) const
+    const bool solve_for_Faraday, const int ngrow) const
 {
     auto& warpx = WarpX::GetInstance();
     for (int lev = 0; lev <= warpx.finestLevel(); ++lev)
     {
         HybridPICSolveE(
             Efield[lev], Jfield[lev], Bfield[lev], *rhofield[lev],
-            eb_update_E[lev], lev, solve_for_Faraday
+            eb_update_E[lev], lev, solve_for_Faraday, ngrow
         );
     }
     // Allow execution of Python callback after E-field push
@@ -751,13 +755,13 @@ void HybridPICModel::HybridPICSolveE (
     ablastr::fields::VectorField const& Bfield,
     amrex::MultiFab const& rhofield,
     std::array< std::unique_ptr<amrex::iMultiFab>,3 >& eb_update_E,
-    const int lev, const bool solve_for_Faraday) const
+    const int lev, const bool solve_for_Faraday, const int ngrow) const
 {
     ABLASTR_PROFILE("WarpX::HybridPICSolveE()");
 
     HybridPICSolveE(
         Efield, Jfield, Bfield, rhofield, eb_update_E, lev,
-        PatchType::fine, solve_for_Faraday
+        PatchType::fine, solve_for_Faraday, ngrow
     );
     if (lev > 0)
     {
@@ -773,7 +777,7 @@ void HybridPICModel::HybridPICSolveE (
     amrex::MultiFab const& rhofield,
     std::array< std::unique_ptr<amrex::iMultiFab>,3 >& eb_update_E,
     const int lev, PatchType patch_type,
-    const bool solve_for_Faraday) const
+    const bool solve_for_Faraday, const int ngrow) const
 {
     auto& warpx = WarpX::GetInstance();
 
@@ -783,7 +787,7 @@ void HybridPICModel::HybridPICSolveE (
     // Solve E field in regular cells
     warpx.get_pointer_fdtd_solver_fp(lev)->HybridPICSolveE(
         Efield, current_fp_plasma, Jfield, Bfield, rhofield,
-        *electron_pressure_fp, eb_update_E, lev, this, solve_for_Faraday
+        *electron_pressure_fp, eb_update_E, lev, this, solve_for_Faraday, ngrow
     );
     amrex::Real const time = warpx.gett_old(0) + warpx.getdt(0);
     warpx.ApplyEfieldBoundary(lev, patch_type, time);

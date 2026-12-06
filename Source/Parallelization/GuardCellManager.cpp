@@ -202,6 +202,13 @@ guardCellManager::Init (
         ng_alloc_Rho += extra;
     }
 
+    // MEASUREMENT: the hybrid-PIC wide-halo RK4 schedule needs J on at least
+    // two guard layers (the deposition region is unchanged).
+    if (electromagnetic_solver_id == ElectromagneticSolverAlgo::HybridPIC) {
+        ng_alloc_J.max(amrex::IntVect(2));
+        ng_alloc_Rho.max(amrex::IntVect(2));
+    }
+
     // After pushing particle
     int ng_alloc_F_int = (do_moving_window) ? 2 : 0;
     // CKC solver requires one additional guard cell

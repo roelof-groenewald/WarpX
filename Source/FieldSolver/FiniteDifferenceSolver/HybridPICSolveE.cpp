@@ -371,8 +371,12 @@ void FiniteDifferenceSolver::CalculateCurrentAmpereCartesian (
     // along the directions in which it is cell-centered, since it is
     // interpolated to the nodes; the curl reads B one cell further out still.
     if (ngrow > 0) {
-        WARPX_ALWAYS_ASSERT_WITH_MESSAGE(!EB::enabled(),
-            "CalculateCurrentAmpereCartesian: ngrow > 0 is not implemented with embedded boundaries.");
+        // The embedded-boundary flags are read on the grown box.
+        for (int idim = 0; idim < 3; ++idim) {
+            WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
+                !EB::enabled() || eb_update_E[idim]->nGrowVect().allGE(amrex::IntVect(ngrow + 1)),
+                "CalculateCurrentAmpereCartesian: eb_update_E needs ngrow+1 guard cells.");
+        }
         for (int idim = 0; idim < 3; ++idim) {
             WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
                 Jfield[idim]->nGrowVect().allGE(amrex::IntVect(ngrow + 1)) &&
@@ -1114,8 +1118,11 @@ void FiniteDifferenceSolver::HybridPICSolveECartesian (
     // the vacuum-seam decision). The terms that are not available on guard
     // cells are excluded.
     if (ngrow > 0) {
-        WARPX_ALWAYS_ASSERT_WITH_MESSAGE(!EB::enabled(),
-            "HybridPICSolveECartesian: ngrow > 0 is not implemented with embedded boundaries.");
+        for (int idim = 0; idim < 3; ++idim) {
+            WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
+                !EB::enabled() || eb_update_E[idim]->nGrowVect().allGE(amrex::IntVect(ngrow)),
+                "HybridPICSolveECartesian: eb_update_E needs ngrow guard cells.");
+        }
         WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
             !(include_hyper_resistivity_term && solve_for_Faraday),
             "HybridPICSolveECartesian: ngrow > 0 is not implemented with hyper-resistivity.");

@@ -203,7 +203,8 @@ public:
         ablastr::fields::MultiLevelScalarField const& rhofield,
         amrex::Vector<std::array< std::unique_ptr<amrex::iMultiFab>,3 > >& eb_update_E,
         amrex::Real dt, SubcyclingHalf subcycling_half,
-        amrex::IntVect ng, std::optional<bool> nodal_sync);
+        amrex::IntVect ng, std::optional<bool> nodal_sync,
+        int ngrow = 0, bool exchange = true);
 
     /**
      * \brief
@@ -474,6 +475,10 @@ public:
      *  count guess when RKF45 adaptive stepping is active). May increase under
      *  stress and slowly decay toward 2*n_attempts (absolute minimum 2). */
     int m_substeps = 10;
+
+    // MEASUREMENT: compute RK4 stages 1 and 3 on one extra guard layer and
+    // exchange B once per two stages (set per step in BfieldEvolve).
+    bool m_wide_halo = false;
 
     /** Intervals to use RKF45 integrator and to update substeps parameter */
     ablastr::utils::text::IntervalsParser m_rkf45_intervals;

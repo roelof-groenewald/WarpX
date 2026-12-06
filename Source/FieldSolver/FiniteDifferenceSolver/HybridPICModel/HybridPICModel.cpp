@@ -25,6 +25,7 @@
 
 #include <AMReX_Random.H>
 
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -2300,6 +2301,50 @@ void HybridPICModel::BfieldEvolve (
     IntVect ng, std::optional<bool> nodal_sync )
 {
     bool use_rkf45 = DoRKF45(step);
+
+    // MEASUREMENT: each RK4 stage reads B one guard layer further out than it
+    // writes, so with two consistent guard layers one exchange can serve two
+    // stages. Enabled with the environment variable WARPX_HYBRID_WIDE_HALO=1.
+    m_wide_halo = false;
+    {
+        auto& warpx = WarpX::GetInstance();
+        char const* env = std::getenv("WARPX_HYBRID_WIDE_HALO");
+        bool const requested = env && std::atoi(env) > 0;
+        std::string reason;
+#if defined(WARPX_DIM_RZ) || defined(WARPX_DIM_RCYLINDER) || defined(WARPX_DIM_RSPHERE)
+        reason = "radial geometry";
+#else
+        if (WarpX::grid_type != GridType::Staggered) { reason = "collocated grid"; }
+        else if (m_include_hyper_resistivity_term) { reason = "hyper-resistivity"; }
+        else if (m_has_per_species_eta) { reason = "per-species resistivity"; }
+        else if (warpx.DoPML()) { reason = "PML"; }
+        else if (warpx.finestLevel() > 0) { reason = "mesh refinement"; }
+        else if (use_rkf45) { reason = "RKF45"; }
+        else if (ng.min() < 2) { reason = "E/B have fewer than 2 guard cells"; }
+        else {
+            IntVect const need(2);
+            bool enough = rhofield[lev]->nGrowVect().allGE(need) &&
+                warpx.m_fields.get(FieldType::hybrid_electron_pressure_fp, lev)->nGrowVect().allGE(need);
+            for (int d = 0; d < 3; ++d) {
+                enough = enough && Jfield[lev][d]->nGrowVect().allGE(need) &&
+                    warpx.m_fields.get(FieldType::hybrid_current_fp_plasma,
+                        ablastr::fields::Direction{d}, lev)->nGrowVect().allGE(need);
+                if (EB::enabled()) {
+                    enough = enough && eb_update_E[lev][d]->nGrowVect().allGE(need);
+                }
+            }
+            if (!enough) { reason = "J, rho, P_e or EB flags have fewer than 2 guard cells"; }
+        }
+#endif
+        m_wide_halo = requested && reason.empty();
+        static bool reported = false;
+        if (requested && !reported) {
+            amrex::Print() << "Hybrid-PIC wide-halo RK4: "
+                           << (m_wide_halo ? std::string("ON") : "OFF (" + reason + ")") << "\n";
+            reported = true;
+        }
+    }
+
     // Make copies of the current B-field multifabs (at t = n) since the
     // starting B-field is needed for the integration logic.
     // We also store the initial B-field from the start of this integration step
@@ -2459,11 +2504,26 @@ void HybridPICModel::BfieldEvolveRK4 (
         );
     }
 
+    // With the wide halo, stages 1 and 3 are computed on one extra guard
+    // layer and skip the B exchange. The exchange after stages 2 and 4 is
+    // moved after the combination kernels, so that the guard cells of the
+    // combined B come from neighboring valid cells.
+    bool const wide = m_wide_halo;
+    int const ngrow = wide ? 1 : 0;
+    bool const exchange = !wide;
+    auto ExchangeB = [&] () {
+        BL_PROFILE("HybridPIC::RK4_wide_halo_FillBoundaryB");
+        auto& warpx = WarpX::GetInstance();
+        warpx.FillBoundaryB(ng, nodal_sync);
+        warpx.ApplyBfieldBoundary(lev, PatchType::fine, subcycling_half,
+            warpx.gett_old(0) + dt);
+    };
+
     // The Runge-Kutta scheme begins here.
     // Step 1:
     FieldPush(
         Bfield, Efield, Jfield, rhofield, eb_update_E,
-        0.5_rt*dt, subcycling_half, ng, nodal_sync
+        0.5_rt*dt, subcycling_half, ng, nodal_sync, ngrow, exchange
     );
 
     // The Bfield is now given by:
@@ -2479,7 +2539,7 @@ void HybridPICModel::BfieldEvolveRK4 (
     // Step 2:
     FieldPush(
         Bfield, Efield, Jfield, rhofield, eb_update_E,
-        0.5_rt*dt, subcycling_half, ng, nodal_sync
+        0.5_rt*dt, subcycling_half, ng, nodal_sync, 0, exchange
     );
 
     // The Bfield is now given by:
@@ -2532,10 +2592,20 @@ void HybridPICModel::BfieldEvolveRK4 (
         );
     }
 
+    if (wide) {
+        ExchangeB();
+        // Recompute 0.5 * dt * K1 with the exchanged guard cells of B.
+        for (int ii = 0; ii < 3; ii++) {
+            MultiFab::LinComb(
+                K[ii], 1._rt, *Bfield[lev][ii], 0, -1._rt, B_old[ii], 0, 1, 1, ng
+            );
+        }
+    }
+
     // Step 3:
     FieldPush(
         Bfield, Efield, Jfield, rhofield, eb_update_E,
-        dt, subcycling_half, ng, nodal_sync
+        dt, subcycling_half, ng, nodal_sync, ngrow, exchange
     );
 
     // The Bfield is now given by:
@@ -2551,7 +2621,7 @@ void HybridPICModel::BfieldEvolveRK4 (
     // Step 4:
     FieldPush(
         Bfield, Efield, Jfield, rhofield, eb_update_E,
-        0.5_rt*dt, subcycling_half, ng, nodal_sync
+        0.5_rt*dt, subcycling_half, ng, nodal_sync, 0, exchange
     );
 
     // The Bfield is now given by:
@@ -2607,6 +2677,7 @@ void HybridPICModel::BfieldEvolveRK4 (
             }
         );
     }
+    if (wide) { ExchangeB(); }
 }
 
 amrex::Real HybridPICModel::BfieldEvolveRKF45 (
@@ -2976,16 +3047,16 @@ void HybridPICModel::FieldPush (
     ablastr::fields::MultiLevelScalarField const& rhofield,
     amrex::Vector<std::array< std::unique_ptr<amrex::iMultiFab>,3 > >& eb_update_E,
     amrex::Real dt, SubcyclingHalf subcycling_half,
-    IntVect ng, std::optional<bool> nodal_sync )
+    IntVect ng, std::optional<bool> nodal_sync, int ngrow, bool exchange )
 {
     auto& warpx = WarpX::GetInstance();
 
     amrex::Real const t_old = warpx.gett_old(0);
 
     // Calculate J = curl x B / mu0 - J_ext
-    CalculatePlasmaCurrent(Bfield, eb_update_E);
+    CalculatePlasmaCurrent(Bfield, eb_update_E, ngrow);
     // Calculate the E-field from Ohm's law
-    HybridPICSolveE(Efield, Jfield, Bfield, rhofield, eb_update_E, true);
+    HybridPICSolveE(Efield, Jfield, Bfield, rhofield, eb_update_E, true, ngrow);
     // Call FillBoundary if a collocated grid is used
     if (Bz_IndexType[0] == Ez_IndexType[0]) {
         warpx.FillBoundaryE(ng, nodal_sync);
@@ -2995,8 +3066,12 @@ void HybridPICModel::FieldPush (
     }
 
     // Push forward the B-field using Faraday's law
-    warpx.EvolveB(dt, subcycling_half, t_old);
-    warpx.FillBoundaryB(ng, nodal_sync);
+    warpx.EvolveB(dt, subcycling_half, t_old, ngrow);
+    if (!exchange) { return; }
+    {
+        BL_PROFILE("HybridPIC::FieldPush_FillBoundaryB");
+        warpx.FillBoundaryB(ng, nodal_sync);
+    }
     // EvolveB applied the field boundary conditions before the exchange, so
     // guard cells outside the domain that mirror guard cells of a neighboring
     // box (e.g., where a PEC wall meets a box boundary) still hold values from

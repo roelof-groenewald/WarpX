@@ -398,18 +398,25 @@ void HybridPICModel::AllocateLevelMFs (
             lev, amrex::convert(ba, jz_nodal_flag), dm, ncomps, ngJ, 0.0_rt);
     }
 
-    // the external current density multifab matches the current staggering and
-    // one ghost cell is used since we interpolate the current to a nodal grid
+    // the external current density multifab matches the current staggering.
+    // It is subtracted from the plasma current on ngrow+1 guard layers (ngrow
+    // is 1 in the wide-halo RK4 stages, since we interpolate the current to a
+    // nodal grid), so it gets the guard cells of J. The parser evaluates it on
+    // all its guard cells and reads the EB update flags there, which have
+    // ng_FieldSolver guard cells.
     if (m_has_external_current) {
+        IntVect ngJ_external = ngJ;
+        ngJ_external.min(WarpX::GetInstance().get_ng_fieldsolver());
+        ngJ_external.max(IntVect(1));
         fields.alloc_init(FieldType::hybrid_current_fp_external, Direction{0},
             lev, amrex::convert(ba, jx_nodal_flag),
-            dm, ncomps, IntVect(1), 0.0_rt);
+            dm, ncomps, ngJ_external, 0.0_rt);
         fields.alloc_init(FieldType::hybrid_current_fp_external, Direction{1},
             lev, amrex::convert(ba, jy_nodal_flag),
-            dm, ncomps, IntVect(1), 0.0_rt);
+            dm, ncomps, ngJ_external, 0.0_rt);
         fields.alloc_init(FieldType::hybrid_current_fp_external, Direction{2},
             lev, amrex::convert(ba, jz_nodal_flag),
-            dm, ncomps, IntVect(1), 0.0_rt);
+            dm, ncomps, ngJ_external, 0.0_rt);
     }
 
     if (m_add_external_fields) {
@@ -2339,8 +2346,12 @@ void HybridPICModel::BfieldEvolve (
                 if (EB::enabled()) {
                     enough = enough && eb_update_E[lev][d]->nGrowVect().allGE(need);
                 }
+                if (m_has_external_current) {
+                    enough = enough && warpx.m_fields.get(FieldType::hybrid_current_fp_external,
+                        ablastr::fields::Direction{d}, lev)->nGrowVect().allGE(need);
+                }
             }
-            if (!enough) { reason = "J, rho, P_e or EB flags have fewer than 2 guard cells"; }
+            if (!enough) { reason = "J, rho, P_e, external J or EB flags have fewer than 2 guard cells"; }
         }
 #endif
         m_wide_halo = requested && reason.empty();

@@ -162,27 +162,31 @@ namespace
         }
     }
 
-    /** Fill the guard nodes of a nodal vector MultiFab (3 components) that lie
-     *  outside the domain in non-periodic directions, so that the binomial
-     *  filter applied afterwards is a symmetric operator.
-     *  At PEC boundaries the extension has the mirror symmetry of the electric
-     *  field (and of J_e and J_e x B): about the boundary node, the normal
-     *  component is even and the tangential components are odd and set to
-     *  zero on the boundary, like the tangential E on a PEC boundary. At other
+    /** Fill the guard nodes of a nodal vector (3 components) or scalar
+     *  (1 component) MultiFab that lie outside the domain in non-periodic
+     *  directions, so that the binomial filter applied afterwards is a
+     *  symmetric operator.
+     *  At PEC boundaries the extension mirrors about the boundary node. A
+     *  vector has the mirror symmetry of the electric field (and of J_e and
+     *  J_e x B): the normal component is even and the tangential components
+     *  are odd and set to zero on the boundary, like the tangential E on a PEC
+     *  boundary. A scalar (the density) is even. At other
      *  boundaries the extension mirrors about the point half a cell beyond the
      *  boundary node, f(lo - m) = f(lo + m - 1), which makes the filter equal
      *  repeated 1-2-1 passes with no flux across the boundary. */
     void ReflectGuardNodesAtDomainBoundaries (
         amrex::MultiFab& mf, amrex::Geometry const& geom)
     {
-        AMREX_ALWAYS_ASSERT(mf.nComp() == 3);
-        ZeroTangentialOnPECBoundaries(mf, geom);
+        int const ncomp = mf.nComp();
+        AMREX_ALWAYS_ASSERT(ncomp == 1 || ncomp == 3);
+        if (ncomp == 3) { ZeroTangentialOnPECBoundaries(mf, geom); }
         amrex::Box const domain = amrex::convert(geom.Domain(), amrex::IntVect::TheNodeVector());
         // One direction at a time, so that corner guard nodes are mirrored
         // from guard nodes already filled in the previous directions.
         for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
             if (geom.isPeriodic(idim)) { continue; }
-            int const normal_comp = NormalComponent(idim);
+            // All components of a scalar are even
+            int const normal_comp = (ncomp == 3) ? NormalComponent(idim) : 0;
             for (int side = 0; side < 2; ++side) {
                 int const bnd = (side == 0) ? domain.smallEnd(idim) : domain.bigEnd(idim);
                 bool const pec = IsPEC(idim, side);
@@ -200,7 +204,7 @@ namespace
                     }
                     if (!bx.ok()) { continue; }
                     amrex::Array4<amrex::Real> const& arr = mf.array(mfi);
-                    amrex::ParallelFor(bx, 3,
+                    amrex::ParallelFor(bx, ncomp,
                         [=] AMREX_GPU_DEVICE (int i, int j, int k, int n) {
                             int ii = i, jj = j, kk = k;
                             if (idim == 0) { ii = mirror - i; }
@@ -228,13 +232,17 @@ namespace
         filter.ApplyStencil(dst, src, lev);
     }
 
-    /** Calculate the filtered Hall term E_Hall = S[(S J_e) x B / rho] on the
-     *  nodes, with J_e = J - J_i, rho floored at rho_floor and S the binomial
-     *  filter set by hybrid_pic_model.hall_filter_npass_each_dir. S is
-     *  symmetric, so the sum over the grid of E_Hall . J_e is
-     *  sum((S J_e x B) . S J_e / rho) = 0 for any density profile. Dividing by
-     *  rho before the outer filter averages E itself, so near a plasma-vacuum
-     *  edge the filter does not spread the numerator into low-density cells.
+    /** Calculate the filtered Hall term E_Hall = S[(S J_e) x B / (S rho)] on
+     *  the nodes, with J_e = J - J_i, S rho floored at rho_floor and S the
+     *  binomial filter set by hybrid_pic_model.hall_filter_npass_each_dir.
+     *  S is symmetric, so the sum over the grid of E_Hall . J_e is
+     *  sum((S J_e x B) . S J_e / S rho) = 0 for any density profile.
+     *  Since J_e = rho v_e, (S J_e) / (S rho) is a density-weighted average of
+     *  the electron velocity over the filter stencil: next to a steep density
+     *  gradient, the current that S J_e moves onto a low-density node comes
+     *  with its density, so it is not amplified by that node's small density.
+     *  With holmstrom_vacuum_region, the Hall term is zero on vacuum nodes
+     *  before the outer filter, as it is on vacuum edges without the filter.
      *  The whistler frequency is reduced by S(k)^2 at short wavelengths, which
      *  relaxes the explicit limit on the B substeps. */
     void CalculateFilteredHallTerm (
@@ -321,8 +329,24 @@ namespace
         // not depend on B outside the domain.
         ZeroTangentialOnPECBoundaries(SJe_mf, geom);
 
-        // (S J_e) x B / rho on the valid nodes, or, with local_h, also on the
-        // guard nodes inside the domain
+        // S rho on the same nodes as S J_e. rho is up to date on its guard
+        // cells, so when it has enough of them they are copied instead of
+        // exchanged again; the guard nodes outside the domain are reflected.
+        amrex::MultiFab rho_mf(ba, dm, 1, Je_mf.nGrowVect());
+        amrex::MultiFab Srho_mf(ba, dm, 1, SJe_mf.nGrowVect());
+        bool const copy_rho_guards = rhofield.nGrowVect().allGE(rho_mf.nGrowVect());
+        amrex::MultiFab::Copy(rho_mf, rhofield, 0, 0, 1,
+            copy_rho_guards ? rho_mf.nGrowVect() : amrex::IntVect(0));
+        if (copy_rho_guards) {
+            ReflectGuardNodesAtDomainBoundaries(rho_mf, geom);
+            filter.ApplyStencil(Srho_mf, rho_mf, lev);
+        } else {
+            ApplyHallFilter(filter, Srho_mf, rho_mf, geom, lev);
+        }
+        bool const holmstrom_vacuum_region = hybrid_model->m_holmstrom_vacuum_region;
+
+        // (S J_e) x B / (S rho) on the valid nodes, or, with local_h, also on
+        // the guard nodes inside the domain
         amrex::Box const domain = amrex::convert(geom.Domain(), amrex::IntVect::TheNodeVector());
 #ifdef AMREX_USE_OMP
 #pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
@@ -331,6 +355,7 @@ namespace
             amrex::Array4<amrex::Real> const& h = h_mf.array(mfi);
             amrex::Array4<amrex::Real const> const& SJe = SJe_mf.const_array(mfi);
             amrex::Array4<amrex::Real const> const& rho = rhofield.const_array(mfi);
+            amrex::Array4<amrex::Real const> const& Srho = Srho_mf.const_array(mfi);
             amrex::Array4<amrex::Real const> const& Bx = Bfield[0]->const_array(mfi);
             amrex::Array4<amrex::Real const> const& By = Bfield[1]->const_array(mfi);
             amrex::Array4<amrex::Real const> const& Bz = Bfield[2]->const_array(mfi);
@@ -349,6 +374,12 @@ namespace
                 }
             }
             amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE (int i, int j, int k){
+                if (holmstrom_vacuum_region && rho(i, j, k) < rho_floor) {
+                    h(i, j, k, 0) = 0._rt;
+                    h(i, j, k, 1) = 0._rt;
+                    h(i, j, k, 2) = 0._rt;
+                    return;
+                }
                 auto Bx_interp = Interp(Bx, Bx_stag, nodal, coarsen, i, j, k, 0);
                 auto By_interp = Interp(By, By_stag, nodal, coarsen, i, j, k, 0);
                 auto Bz_interp = Interp(Bz, Bz_stag, nodal, coarsen, i, j, k, 0);
@@ -357,7 +388,7 @@ namespace
                     By_interp += Interp(By_ext, By_stag, nodal, coarsen, i, j, k, 0);
                     Bz_interp += Interp(Bz_ext, Bz_stag, nodal, coarsen, i, j, k, 0);
                 }
-                amrex::Real const inv_rho = 1._rt / std::max(rho(i, j, k), rho_floor);
+                amrex::Real const inv_rho = 1._rt / std::max(Srho(i, j, k), rho_floor);
                 h(i, j, k, 0) = (SJe(i, j, k, 1) * Bz_interp - SJe(i, j, k, 2) * By_interp) * inv_rho;
                 h(i, j, k, 1) = (SJe(i, j, k, 2) * Bx_interp - SJe(i, j, k, 0) * Bz_interp) * inv_rho;
                 h(i, j, k, 2) = (SJe(i, j, k, 0) * By_interp - SJe(i, j, k, 1) * Bx_interp) * inv_rho;

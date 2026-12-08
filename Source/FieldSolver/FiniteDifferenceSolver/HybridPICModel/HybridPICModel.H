@@ -498,6 +498,11 @@ public:
     static constexpr int hall_filter_max_npass = 8;
     /** Whether the Hall-term filter has at least one pass in some direction. */
     bool m_use_hall_filter = false;
+    /** Nodal weight of the Hall-term filter next to embedded boundaries (see
+     *  CalculateFilteredHallTerm in HybridPICSolveE.cpp). It depends only on
+     *  the grids and the embedded boundaries, so it is computed on first use
+     *  and again when the grids change. */
+    mutable std::unique_ptr<amrex::MultiFab> m_hall_filter_eb_weight;
 
     /** Density sampling for the vacuum-seam decision, see VacuumSeamSwitchMode. */
     VacuumSeamSwitchMode m_vacuum_seam_switch_mode = VacuumSeamSwitchMode::Edge;

@@ -395,6 +395,107 @@ namespace
         return s;
     }
 
+    /** (a - ai) interpolated from the points of an E-like component to node
+     *  (i, j, k), with the points that the solver does not update (u = 0)
+     *  counted as zero. cc: directions in which the component is
+     *  cell-centered. */
+    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+    amrex::Real InterpUpdated (
+        amrex::Array4<amrex::Real const> const& a, amrex::Array4<amrex::Real const> const& ai,
+        amrex::Array4<int const> const& u, amrex::GpuArray<int, 3> const& cc,
+        int i, int j, int k) noexcept
+    {
+        amrex::Real sum = 0._rt;
+        for (int oi = 0; oi <= cc[0]; ++oi) {
+            for (int oj = 0; oj <= cc[1]; ++oj) {
+                for (int ok = 0; ok <= cc[2]; ++ok) {
+                    if (u(i - oi, j - oj, k - ok)) {
+                        sum += a(i - oi, j - oj, k - ok) - ai(i - oi, j - oj, k - ok);
+                    }
+                }
+            }
+        }
+        return std::ldexp(sum, -(cc[0] + cc[1] + cc[2]));
+    }
+
+    /** Weight f = M / (S M) of the Hall-term filter next to embedded
+     *  boundaries, on the nodes of ba and ng guard nodes. The mask M is 1 on
+     *  the nodes from which at least one E point updated by the solver
+     *  (eb_update_E) is interpolated, and 0 on the other nodes, which lie
+     *  inside the embedded boundaries. f is exactly 1 on the nodes whose
+     *  filter stencil has only nodes with M = 1, since the filter weights
+     *  are powers of 2 that sum to 1. */
+    std::unique_ptr<amrex::MultiFab> MakeHallFilterEBWeight (
+        std::array< std::unique_ptr<amrex::iMultiFab>,3 > const& eb_update_E,
+        amrex::BoxArray const& ba, amrex::DistributionMapping const& dm,
+        amrex::IntVect const& ng, amrex::IntVect const& npass,
+        HallFilterStencil const& stencil, amrex::Geometry const& geom)
+    {
+        // Directions in which each E component is cell-centered: E point
+        // (i, j, k) then lies between nodes (i, j, k) and (i + 1, j, k)
+        amrex::GpuArray<amrex::GpuArray<int, 3>, 3> cc{};
+        for (int c = 0; c < 3; ++c) {
+            WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
+                eb_update_E[c]->boxArray().CellEqual(ba)
+                && eb_update_E[c]->DistributionMap() == dm
+                && eb_update_E[c]->nGrowVect().allGE(amrex::IntVect(1)),
+                "CalculateFilteredHallTerm: eb_update_E does not match the nodal grids.");
+            for (int d = 0; d < 3; ++d) {
+                cc[c][d] = (d < AMREX_SPACEDIM && eb_update_E[c]->ixType().cellCentered(d)) ? 1 : 0;
+            }
+        }
+
+        // M on the valid nodes. Only E points inside the domain count: the
+        // flags of guard cells outside a non-periodic boundary are always 1.
+        amrex::MultiFab mask(ba, dm, 1, ng + npass);
+        mask.setVal(0._rt);
+        {
+            auto const& m = mask.arrays();
+            auto const& ux = eb_update_E[0]->const_arrays();
+            auto const& uy = eb_update_E[1]->const_arrays();
+            auto const& uz = eb_update_E[2]->const_arrays();
+            amrex::ParallelFor(mask, amrex::IntVect(0),
+                [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) {
+                    amrex::Array4<int const> const u[3] = {ux[b], uy[b], uz[b]};
+                    int const node[3] = {i, j, k};
+                    bool used = false;
+                    for (int c = 0; c < 3; ++c) {
+                        for (int oi = 0; oi <= cc[c][0]; ++oi) {
+                            for (int oj = 0; oj <= cc[c][1]; ++oj) {
+                                for (int ok = 0; ok <= cc[c][2]; ++ok) {
+                                    int const off[3] = {oi, oj, ok};
+                                    bool inside = true;
+                                    for (int d = 0; d < 3; ++d) {
+                                        int const p = node[d] - off[d];
+                                        inside = inside && p >= stencil.lo[d]
+                                            && (cc[c][d] ? p < stencil.hi[d] : p <= stencil.hi[d]);
+                                    }
+                                    used = used || (inside && u[c](i - oi, j - oj, k - ok) != 0);
+                                }
+                            }
+                        }
+                    }
+                    m[b](i, j, k) = used ? 1._rt : 0._rt;
+                });
+        }
+        ablastr::utils::communication::FillBoundary(
+            mask, mask.nGrowVect(), WarpX::do_single_precision_comms, geom.periodicity());
+
+        // f = M / (S M); S M > 0 where M = 1, from the weight of the node itself
+        auto weight = std::make_unique<amrex::MultiFab>(ba, dm, 1, ng);
+        {
+            auto const& f = weight->arrays();
+            auto const& m = mask.const_arrays();
+            amrex::ParallelFor(*weight, ng,
+                [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) {
+                    f[b](i, j, k) = (m[b](i, j, k) > 0._rt)
+                        ? 1._rt / stencil.ApplyScalar<0>(m[b], i, j, k) : 0._rt;
+                });
+        }
+        amrex::Gpu::streamSynchronize();
+        return weight;
+    }
+
     /** Calculate the filtered Hall term E_Hall = S[(S J_e) x B / (S rho)] on
      *  the nodes, with J_e = J - J_i, S rho floored at rho_floor and S the
      *  binomial filter set by hybrid_pic_model.hall_filter_npass_each_dir.
@@ -406,6 +507,13 @@ namespace
      *  with its density, so it is not amplified by that node's small density.
      *  With holmstrom_vacuum_region, the Hall term is zero on vacuum nodes
      *  before the outer filter, as it is on vacuum edges without the filter.
+     *  With embedded boundaries, J_e is zero on the points of E that the
+     *  solver does not update, J_e and rho are multiplied by the weight
+     *  f = M / (S M) of MakeHallFilterEBWeight before the inner filter, h is
+     *  zero where M = 0, and E_Hall = f S h. Then no value crosses the
+     *  embedded boundaries, (f S h) . J_e still sums to h . S(f J_e) = 0, and
+     *  both filters remain weighted averages next to the embedded boundaries.
+     *  Since f = 1 away from them, the result there is unchanged.
      *  The whistler frequency is reduced by S(k)^2 at short wavelengths, which
      *  relaxes the explicit limit on the B substeps.
      *  Each of the three kernels below is launched once for all boxes. */
@@ -418,6 +526,7 @@ namespace
         bool include_external_fields,
         amrex::MultiFab const& rhofield, amrex::Real rho_floor,
         HybridPICModel const* hybrid_model,
+        std::array< std::unique_ptr<amrex::iMultiFab>,3 > const& eb_update_E,
         amrex::Geometry const& geom)
     {
         using ablastr::coarsen::sample::Interp;
@@ -471,6 +580,17 @@ namespace
         amrex::MultiFab Je_mf(ba, dm, 3, local_h ? ng_h + npass : ng_h);
         amrex::MultiFab h_mf(ba, dm, 3, ng_h);
 
+        bool const has_eb = EB::enabled();
+        amrex::MultiFab const* eb_weight = nullptr;
+        if (has_eb) {
+            auto& cached = hybrid_model->m_hall_filter_eb_weight;
+            if (!cached || !(cached->boxArray() == ba) || !(cached->DistributionMap() == dm)
+                || cached->nGrowVect() != Je_mf.nGrowVect()) {
+                cached = MakeHallFilterEBWeight(eb_update_E, ba, dm, Je_mf.nGrowVect(), npass, stencil, geom);
+            }
+            eb_weight = cached.get();
+        }
+
         // J_e = J - J_i on the valid nodes
         {
             auto const& Je = Je_mf.arrays();
@@ -480,8 +600,28 @@ namespace
             auto const& Jix = Jifield[0]->const_arrays();
             auto const& Jiy = Jifield[1]->const_arrays();
             auto const& Jiz = Jifield[2]->const_arrays();
+            // With embedded boundaries, J_e is zero on the points of E that
+            // the solver does not update, where J is not calculated.
+            amrex::MultiArray4<int const> ux, uy, uz;
+            amrex::GpuArray<amrex::GpuArray<int, 3>, 3> cc{};
+            if (has_eb) {
+                ux = eb_update_E[0]->const_arrays();
+                uy = eb_update_E[1]->const_arrays();
+                uz = eb_update_E[2]->const_arrays();
+                for (int c = 0; c < 3; ++c) {
+                    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                        cc[c][d] = eb_update_E[c]->ixType().cellCentered(d) ? 1 : 0;
+                    }
+                }
+            }
             amrex::ParallelFor(Je_mf, amrex::IntVect(0),
                 [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) {
+                    if (has_eb) {
+                        Je[b](i, j, k, 0) = InterpUpdated(Jx[b], Jix[b], ux[b], cc[0], i, j, k);
+                        Je[b](i, j, k, 1) = InterpUpdated(Jy[b], Jiy[b], uy[b], cc[1], i, j, k);
+                        Je[b](i, j, k, 2) = InterpUpdated(Jz[b], Jiz[b], uz[b], cc[2], i, j, k);
+                        return;
+                    }
                     Je[b](i, j, k, 0) = Interp(Jx[b], Jx_stag, nodal, coarsen, i, j, k, 0)
                         - Interp(Jix[b], Jx_stag, nodal, coarsen, i, j, k, 0);
                     Je[b](i, j, k, 1) = Interp(Jy[b], Jy_stag, nodal, coarsen, i, j, k, 0)
@@ -490,18 +630,31 @@ namespace
                         - Interp(Jiz[b], Jz_stag, nodal, coarsen, i, j, k, 0);
                 });
         }
+        if (has_eb) {
+            for (int n = 0; n < 3; ++n) {
+                amrex::MultiFab::Multiply(Je_mf, *eb_weight, 0, n, 1, 0);
+            }
+        }
         ablastr::utils::communication::FillBoundary(
             Je_mf, Je_mf.nGrowVect(), WarpX::do_single_precision_comms, geom.periodicity());
 
         // S rho needs rho on as many guard nodes as J_e. rho is up to date on
         // its guard cells, so it is read directly when it has enough of them,
-        // and otherwise from a copy exchanged to that depth.
+        // and otherwise from a copy exchanged to that depth. With embedded
+        // boundaries, the copy is multiplied by the weight.
         std::unique_ptr<amrex::MultiFab> rho_copy;
-        if (!rhofield.nGrowVect().allGE(Je_mf.nGrowVect())) {
+        bool const rho_has_guards = rhofield.nGrowVect().allGE(Je_mf.nGrowVect());
+        if (has_eb || !rho_has_guards) {
             rho_copy = std::make_unique<amrex::MultiFab>(ba, dm, 1, Je_mf.nGrowVect());
-            amrex::MultiFab::Copy(*rho_copy, rhofield, 0, 0, 1, 0);
-            ablastr::utils::communication::FillBoundary(
-                *rho_copy, rho_copy->nGrowVect(), WarpX::do_single_precision_comms, geom.periodicity());
+            amrex::IntVect const ng_copy = rho_has_guards ? Je_mf.nGrowVect() : amrex::IntVect(0);
+            amrex::MultiFab::Copy(*rho_copy, rhofield, 0, 0, 1, ng_copy);
+            if (has_eb) {
+                amrex::MultiFab::Multiply(*rho_copy, *eb_weight, 0, 0, 1, ng_copy);
+            }
+            if (!rho_has_guards) {
+                ablastr::utils::communication::FillBoundary(
+                    *rho_copy, rho_copy->nGrowVect(), WarpX::do_single_precision_comms, geom.periodicity());
+            }
         }
         amrex::MultiFab const& rho_filter_mf = rho_copy ? *rho_copy : rhofield;
         bool const holmstrom_vacuum_region = hybrid_model->m_holmstrom_vacuum_region;
@@ -522,13 +675,16 @@ namespace
                 By_ext = Bfield_external[1]->const_arrays();
                 Bz_ext = Bfield_external[2]->const_arrays();
             }
+            amrex::MultiArray4<amrex::Real const> weight;
+            if (has_eb) { weight = eb_weight->const_arrays(); }
             amrex::IntVect const ng_kernel = local_h ? ng_h : amrex::IntVect(0);
             amrex::AnyCTO(amrex::TypeList<amrex::CompileTimeOptions<0, 1, 2>>{}, {uniform_npass},
                 [&](auto cto_func) { amrex::ParallelFor(h_mf, ng_kernel, cto_func); },
                 [=] AMREX_GPU_DEVICE (int b, int i, int j, int k, auto N_control) {
                     constexpr int N = decltype(N_control)::value;
                     if (!stencil.InDomain(i, j, k)) { return; }
-                    if (holmstrom_vacuum_region && rho[b](i, j, k) < rho_floor) {
+                    if ((has_eb && weight[b](i, j, k) == 0._rt)
+                        || (holmstrom_vacuum_region && rho[b](i, j, k) < rho_floor)) {
                         for (int n = 0; n < 3; ++n) { h[b](i, j, k, n) = 0._rt; }
                         return;
                     }
@@ -573,6 +729,11 @@ namespace
                     stencil.Apply<N>(h[b], i, j, k, Sh);
                     for (int n = 0; n < 3; ++n) { E_hall[b](i, j, k, n) = Sh[n]; }
                 });
+        }
+        if (has_eb) {
+            for (int n = 0; n < 3; ++n) {
+                amrex::MultiFab::Multiply(E_hall_nodal_mf, *eb_weight, 0, n, 1, E_hall_nodal_mf.nGrowVect());
+            }
         }
         // Je_mf, h_mf and rho_copy are freed on return
         amrex::Gpu::streamSynchronize();
@@ -1678,7 +1839,7 @@ void FiniteDifferenceSolver::HybridPICSolveECartesian (
     if (hybrid_model->m_use_hall_filter) {
         CalculateFilteredHallTerm(
             enE_nodal_mf, Jfield, Jifield, Bfield, Bfield_external,
-            include_external_fields, rhofield, rho_floor, hybrid_model, geom);
+            include_external_fields, rhofield, rho_floor, hybrid_model, eb_update_E, geom);
     } else {
         // Loop through the grids, and over the tiles within each grid for the
         // initial, nodal calculation of E

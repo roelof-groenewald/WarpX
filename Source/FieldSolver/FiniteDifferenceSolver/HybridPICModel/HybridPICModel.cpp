@@ -68,24 +68,21 @@ void HybridPICModel::ReadParameters ()
 
     utils::parser::queryWithParser(pp_hybrid, "holmstrom_vacuum_region", m_holmstrom_vacuum_region);
 
-    // Binomial filter in the Hall term, E = S[(S J_e) x B] / (n e), to slow
-    // down grid-scale whistler waves (see HybridPICSolveECartesian).
-    amrex::Vector<int> hall_filter_npass(AMREX_SPACEDIM, 0);
-    utils::parser::queryArrWithParser(
-        pp_hybrid, "hall_filter_npass_each_dir", hall_filter_npass, 0, AMREX_SPACEDIM);
-    for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
-        WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
-            hall_filter_npass[idim] >= 0 && hall_filter_npass[idim] <= hall_filter_max_npass,
-            "hybrid_pic_model.hall_filter_npass_each_dir must be between 0 and "
-            + std::to_string(hall_filter_max_npass) + ".");
-        m_hall_filter_npass[idim] = hall_filter_npass[idim];
-        m_use_hall_filter = m_use_hall_filter || (hall_filter_npass[idim] > 0);
-    }
-    if (m_use_hall_filter) {
+    // Field-aligned filter in the Hall term, E = S[(S J_e) x B / (e S n)], to
+    // slow down grid-scale whistler waves (see HybridPICSolveECartesian).
+    utils::parser::queryWithParser(pp_hybrid, "hall_filter_npass", m_hall_filter_npass);
+    WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
+        m_hall_filter_npass >= 0 && m_hall_filter_npass <= hall_filter_max_npass,
+        "hybrid_pic_model.hall_filter_npass must be between 0 and "
+        + std::to_string(hall_filter_max_npass) + ".");
+    if (UseHallFilter()) {
 #if defined(WARPX_DIM_RZ) || defined(WARPX_DIM_RCYLINDER) || defined(WARPX_DIM_RSPHERE)
         WARPX_ABORT_WITH_MESSAGE(
-            "hybrid_pic_model.hall_filter_npass_each_dir is only implemented in Cartesian geometry.");
+            "hybrid_pic_model.hall_filter_npass is only implemented in Cartesian geometry.");
 #endif
+        utils::parser::getWithParser(pp_hybrid, "hall_filter_bref", m_hall_filter_bref);
+        WARPX_ALWAYS_ASSERT_WITH_MESSAGE(m_hall_filter_bref > 0._rt,
+            "hybrid_pic_model.hall_filter_bref must be positive.");
     }
 
     // edge | node | cell (see VacuumSeamSwitchMode); an unknown value aborts
@@ -3078,9 +3075,11 @@ void HybridPICModel::FieldPush (
 
     // Calculate J = curl x B / mu0 - J_ext
     CalculatePlasmaCurrent(Bfield, eb_update_E, ngrow);
+
     // Calculate the E-field from Ohm's law
     HybridPICSolveE(Efield, Jfield, Bfield, rhofield, eb_update_E, true, ngrow);
-    // Call FillBoundary if a collocated grid is used
+    // Call FillBoundary if a collocated grid is used followed by the boundary
+    // application (for the same reason as with the B-field below)
     if (Bz_IndexType[0] == Ez_IndexType[0]) {
         warpx.FillBoundaryE(ng, nodal_sync);
         for (int lev = 0; lev <= warpx.finestLevel(); ++lev) {
@@ -3099,8 +3098,8 @@ void HybridPICModel::FieldPush (
     // guard cells outside the domain that mirror guard cells of a neighboring
     // box (e.g., where a PEC wall meets a box boundary) still hold values from
     // before the exchange. Apply the boundary conditions again to update them.
-    // This is safe because the boundary conditions available with the hybrid
-    // solver only fill guard cells from values inside the domain.
+    // This is safe because the boundary conditions allowed with the hybrid
+    // solver give the same result when applied twice.
     for (int lev = 0; lev <= warpx.finestLevel(); ++lev) {
         warpx.ApplyBfieldBoundary(lev, PatchType::fine, subcycling_half, t_old + dt);
     }

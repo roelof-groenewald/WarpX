@@ -340,6 +340,14 @@ Overall simulation parameters
           When ``true``, the plasma current density is computed using the mass matrices during the linear stage of PS-JFNK, replacing direct particle calculations. This can enable large speed ups for simulations with many particles.
           In 3D, this option is currently only implemented for ``algo.current_deposition = direct``.
 
+          - ``implicit_evolve.update_mass_matrices_newton_interval`` (``integer``, default: 1).
+            With ``implicit_evolve.use_mass_matrices_jacobian = true``, controls how often the Jacobian mass matrices are refreshed within each nonlinear solve.
+            Must be non-negative. A value of 1 refreshes them every Newton iteration;
+            a value of N > 1 refreshes them at iterations 0, N, 2N, and so on;
+            0 refreshes them only at iteration 0.
+            When ``implicit_evolve.use_mass_matrices_pc = true``, a preconditioner update also refreshes the shared mass matrices, even if this interval would skip the Jacobian refresh.
+            Applies to both the native Newton solver and PETSc SNES.
+
           - ``implicit_evolve.skip_particle_picard_init`` (``bool``, default: false).
             When ``true`` and ``implicit_evolve.use_mass_matrices_jacobian = true``, the full Picard update of the particles is skipped on the initial Newton step, and only a single iteration is performed.
             This can enhance the overall efficiency of the Newton solver.
@@ -1815,7 +1823,8 @@ Particle initialization
 
       * ``<species_name>.flux_direction`` (``int``) only used when injecting from a plane, ``-1`` or ``+1``, direction of flux relative to the plane
 
-      * ``<species_name>.num_particles_per_cell`` (``float``)
+      * ``<species_name>.num_particles_per_cell`` (``float``) average number of macroparticles emitted per cell of the emitting surface *and per time step*.
+        It can therefore be a non-integer (e.g. smaller than 1): in each cell and at each time step, the number of emitted macroparticles is randomly rounded down or up, so as to obtain the correct average.
 
       * ``<species_name>.flux_tmin`` (``float``) optional time at which the flux will be turned on. Ignored when negative.
 
@@ -2153,13 +2162,13 @@ Particle initialization
           and
           `RSPHERE <https://github.com/BLAST-WarpX/warpx/blob/development/Examples/Tests/initial_distribution/inputs_test_rsphere_initial_distribution_prepare.py>`__.
 
-      Sampling uses the Sobol and flipping methods described in :cite:t:`param-ZenitaniPOP2015`.
-      For :math:`\theta \lesssim 0.1`, the Sobol method becomes inefficient (its acceptance
-      efficiency tends to zero as :math:`\theta \rightarrow 0`) and, at the same time, the Maxwell-Juttner
-      distribution becomes almost indistinguishable from a non-relativistic Maxwellian.
-      Thus, for :math:`\theta < 0.1`, the code instead samples an isotropic Maxwellian with thermal spread
-      :math:`\sqrt{\theta}` per component in the drift frame, then applies the same flipping
-      method and Lorentz transform as for the Sobol-sampled momenta.
+      WarpX samples the isotropic Maxwell-Juttner distribution in the drift frame.
+      For :math:`\theta \geq 0.5`, it uses the Sobol method described in :cite:t:`param-ZenitaniPOP2015`.
+      The Sobol acceptance rate tends to zero as :math:`\theta \to 0`.
+      For :math:`\theta < 0.5`, WarpX therefore uses a Gaussian proposal with rejection sampling
+      to draw the normalized kinetic energy :math:`\gamma - 1` and retains the isotropic direction of the proposal.
+      For a nonzero bulk drift, both branches apply Zenitani's flipping method followed by a Lorentz
+      transformation to the simulation frame.
 
     * ``parse_momentum_function``: the momentum :math:`u = (u_{x},u_{y},u_{z})=(\gamma v_{x}/c,\gamma v_{y}/c,\gamma v_{z}/c)` is given by a function in the input
       file. It requires additional arguments ``<species_name>.momentum_function_ux(x,y,z)``,
@@ -3142,6 +3151,36 @@ The accelerator lattice is not supported in the RCYLINDER and RSPHERE geometries
 
             * ``<element_name>.dBdx`` (``float``, in Tesla/meter) optional (default: 0.) the magnetic field gradient
               The field applied to the particles will be ``Bx = dBdx*y`` and ``By = -dBdx*x``.
+
+        * ``sol`` for a solenoid with fringe fields.
+          The magnetic field :math:`B_0(z)` on the axis is the one of a cylindrical current sheet (length :math:`l`, radius :math:`R`) in the center of the element.
+          The field off the axis is its expansion in the radius :math:`r`.
+          This is the model of ``addnewsolenoid`` by D. P. Grote in Warp
+          (:cite:t:`param-Friedman2014`, `source code <https://bitbucket.org/berkeleylab/warp/src/19c22cfe887dcbbf1c6ade459109e04b13baeb06/scripts/lattice/solenoid.py>`__):
+
+          .. math::
+
+             B_0(z) &= \frac{\mathrm{bscale}}{2} \sqrt{1 + \frac{4R^2}{l^2}} \left[ \frac{z + l/2}{\sqrt{(z + l/2)^2 + R^2}} - \frac{z - l/2}{\sqrt{(z - l/2)^2 + R^2}} \right] \\
+             B_z &= B_0 - \frac{r^2}{4} \frac{d^2B_0}{dz^2} + \frac{r^4}{64} \frac{d^4B_0}{dz^4} - \dots \\
+             B_r &= -\frac{r}{2} \frac{dB_0}{dz} + \frac{r^3}{16} \frac{d^3B_0}{dz^3} - \dots
+
+          where :math:`z` is relative to the center of the element.
+          The field is zero outside of the element and for :math:`r \geq R`.
+          This element is not supported in 2D (XZ).
+          This requires these additional parameters:
+
+            * ``<element_name>.ds`` (``float``, in meters) the segment length, including the fringe fields.
+              For comparison, Warp by default includes fringe fields of 10 coil radii on each side of the coil.
+              There is a warning if the field on the axis at the ends of the element is more than 1% of ``bscale``.
+
+            * ``<element_name>.bscale`` (``float``, in Tesla) the magnetic field on the axis in the center of the solenoid
+
+            * ``<element_name>.coil_length`` (``float``, in meters) the length :math:`l` of the current sheet
+
+            * ``<element_name>.coil_radius`` (``float``, in meters) the radius :math:`R` of the current sheet
+
+            * ``<element_name>.nonlinear_terms`` (``integer``, between 0 and 3) optional (default: 1) the number of terms after the linear one in the expansion in the radius.
+              The expansion converges slowly for particles close to the coil radius, where more terms can also be less accurate.
 
         * ``line`` a sub-lattice (line) of elements to append to the lattice.
 
@@ -4383,39 +4422,55 @@ Maxwell solver: kinetic-fluid hybrid
     piecewise-constant-per-cell decision for all three components. Both are
     vacuum-favoring. Only supported in 3D and 2D (XZ) Cartesian geometry.
 
-.. pp:param:: hybrid_pic_model.hall_filter_npass_each_dir
-    :type: list of ``int``
-    :default: ``0`` in each direction
+.. pp:param:: hybrid_pic_model.hall_filter_npass
+    :type: ``int``
+    :default: ``0``
     :optional:
 
-    If :pp:param:`algo.maxwell_solver` is set to ``hybrid``, this sets the number of passes, in each direction, of
-    a binomial (1-2-1) filter :math:`S` applied in the Hall term of the generalized Ohm's law,
+    If :pp:param:`algo.maxwell_solver` is set to ``hybrid``, this sets the number of passes of a filter :math:`S`
+    applied in the Hall term of the generalized Ohm's law,
 
     .. math::
 
         \mathbf{E}_\mathrm{Hall} = S\left[\frac{(S\,\mathbf{J}_e) \times \mathbf{B}}{q_e\, S n_e}\right],
         \qquad \mathbf{J}_e = \mathbf{J} - \mathbf{J}_i .
 
+    Each pass is :math:`1 + \frac{1}{4}(\mathbf{c}\cdot\nabla)^2`, discretized on the nodes in units of the cell size,
+    so it smooths only along the magnetic field: :math:`\mathbf{c}` is the unit vector :math:`\mathbf{b}` along
+    :math:`\mathbf{B}` (its part in the simulated directions, in 1D and 2D) times :math:`\min(|\mathbf{B}| / B_\mathrm{ref}, 1)`,
+    with :math:`B_\mathrm{ref}` set by :pp:param:`hybrid_pic_model.hall_filter_bref`.
+    Where the field direction does not change over a few cells, the filtered Hall term stays perpendicular to
+    :math:`\mathbf{B}`, like the unfiltered one. The small parallel electric field that remains comes only from the
+    change of field direction across the filter stencil, so the filter does much less to break the frozen-in condition
+    (let field lines slip through the plasma) than a filter that also smooths across the field.
     The whistler frequency becomes :math:`S(k)^2` times its unfiltered value, which slows down the fastest,
     grid-scale whistler waves that set the explicit limit on the B-field substeps
-    (:pp:param:`hybrid_pic_model.substeps`). The highest whistler frequency on the grid drops by a factor of
-    about 6.8 for one pass, 12 for two passes and 23 for four passes when the magnetic field is along a grid axis
-    (about 5, 9 and 18 for an oblique field), and the number of substeps needed for stability drops by up to the
-    same factor. The frequency at wavenumber :math:`k` is changed by a relative amount
-    of about :math:`N (k \Delta x)^2 / 2` per filtered direction for :math:`N` passes. Because :math:`S` is
-    symmetric, the filtered Hall term does no net work on the electron current, for any density profile.
-    Since :math:`\mathbf{J}_e = -q_e n_e \mathbf{v}_e`, the ratio :math:`S\,\mathbf{J}_e / S n_e` is a
-    density-weighted average of the electron velocity over the filter stencil, so the filter does not amplify the
-    Hall term next to steep density gradients or at a plasma-vacuum edge. With the filter, the filtered density is
-    floored on the nodes at :pp:param:`hybrid_pic_model.n_floor`, independent of
-    :pp:param:`hybrid_pic_model.vacuum_seam_switch_mode`, which then only affects the other terms. With
-    :pp:param:`hybrid_pic_model.holmstrom_vacuum_region`, the Hall term is set to zero on the nodes where the density
-    is below the floor before the outer filter is applied. At PEC boundaries the filter
-    uses the mirror symmetry of the electric field; at other non-periodic boundaries it does not mix values across
-    the boundary. With embedded boundaries, the filter uses only the nodes from which the electric field updated by
-    the solver is interpolated, and is renormalized next to the embedded boundaries, so that values inside them do
-    not enter the Hall term outside; the electron current is taken as zero where the solver does not update the
-    electric field. Only supported in Cartesian geometry, with at most 8 passes in each direction.
+    (:pp:param:`hybrid_pic_model.substeps`). For a uniform field, the highest whistler frequency on the grid drops by a
+    factor of about 5.5, 8 and 12 for one, two and four passes when the field is along a grid axis, and by about 3, 5
+    and 8 when it is along a cell diagonal in 3D; the number of substeps needed for stability drops by up to the same
+    factor. A wave with wavenumber :math:`k_\parallel` along the field changes frequency by a relative amount of about
+    :math:`N (k_\parallel \Delta x)^2 / 2` for :math:`N` passes. Because :math:`S` is symmetric, the filtered Hall term
+    does no net work on the electron current, for any density profile. Since
+    :math:`\mathbf{J}_e = -q_e n_e \mathbf{v}_e`, the ratio :math:`S\,\mathbf{J}_e / S n_e` is a density-weighted
+    average of the electron velocity along the field, so the filter does not amplify the Hall term next to steep
+    density gradients or at a plasma-vacuum edge. With the filter, the filtered density is floored on the nodes at
+    :pp:param:`hybrid_pic_model.n_floor`, independent of :pp:param:`hybrid_pic_model.vacuum_seam_switch_mode`, which
+    then only affects the other terms. With :pp:param:`hybrid_pic_model.holmstrom_vacuum_region`, the Hall term is set to
+    zero on the nodes where the density is below the floor before the outer filter is applied. The filter does not mix
+    values across non-periodic boundaries; at PEC boundaries, the components of :math:`\mathbf{J}_e` and of the Hall
+    term tangential to the boundary are zero on the boundary nodes. Only supported in Cartesian geometry, with at most
+    4 passes.
+
+.. pp:param:: hybrid_pic_model.hall_filter_bref
+    :type: ``float``
+    :optional:
+
+    The magnetic field strength (in T) at and above which the Hall-term filter
+    (:pp:param:`hybrid_pic_model.hall_filter_npass`) acts at full strength. Below it, the filter step along the field
+    is reduced in proportion to :math:`|\mathbf{B}|`, so the filter does not act at magnetic nulls, where the direction
+    of the field is not defined and where smoothing would let field lines reconnect. Whistler waves are slow where the
+    field is weak, so they need little filtering there. A value of a fraction (for example a quarter to a half) of the
+    typical field strength works well. Required when :pp:param:`hybrid_pic_model.hall_filter_npass` is positive.
 
 .. pp:param:: hybrid_pic_model.add_external_fields
     :type: ``bool``
@@ -4705,7 +4760,7 @@ Additional parameters
     on AMD GPUs such as the MI250X and MI300A for greater than ~4 particles per cell,
     but not neccesarily on NVIDIA hardware such as the A100. This feature is only available
     for CUDA and HIP, and is only recommended for 3D or 2D. It supports the ``direct``,
-    ``esirkepov`` and ``villasenor`` values of :pp:param:`algo.current_deposition` with the
+    ``esirkepov``, ``villasenor`` and ``vay`` values of :pp:param:`algo.current_deposition` with the
     explicit particle push, and cannot be used with more than one azimuthal mode in RZ.
 
 .. pp:param:: warpx.shared_tilesize

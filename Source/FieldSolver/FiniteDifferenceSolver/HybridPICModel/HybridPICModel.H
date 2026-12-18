@@ -32,6 +32,7 @@
 #include <AMReX_REAL.H>
 #include <AMReX_BoxArray.H>
 #include <AMReX_IntVect.H>
+#include <AMReX_iMultiFab.H>
 #include <AMReX_DistributionMapping.H>
 #include <AMReX_Enum.H>
 
@@ -507,6 +508,12 @@ public:
      *  full strength; below it the strength scales with |B|
      *  (hybrid_pic_model.hall_filter_bref). */
     amrex::Real m_hall_filter_bref = 0.0;
+    /** With embedded boundaries: 1 on the edges of the nodal grid whose E
+     *  point the solver updates, 0 elsewhere, one component per direction
+     *  (see CalculateFilteredHallTerm in HybridPICSolveE.cpp). It depends
+     *  only on the grids and the embedded boundaries, so it is computed on
+     *  first use and again when the grids change. */
+    mutable std::unique_ptr<amrex::iMultiFab> m_hall_filter_eb_edges;
 
     /** Density sampling for the vacuum-seam decision, see VacuumSeamSwitchMode. */
     VacuumSeamSwitchMode m_vacuum_seam_switch_mode = VacuumSeamSwitchMode::Edge;

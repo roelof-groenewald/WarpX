@@ -4458,7 +4458,9 @@ Maxwell solver: kinetic-fluid hybrid
     then only affects the other terms. With :pp:param:`hybrid_pic_model.holmstrom_vacuum_region`, the Hall term is set to
     zero on the nodes where the density is below the floor before the outer filter is applied. The filter does not mix
     values across non-periodic boundaries; at PEC boundaries, the components of :math:`\mathbf{J}_e` and of the Hall
-    term tangential to the boundary are zero on the boundary nodes. Only supported in Cartesian geometry, with at most
+    term tangential to the boundary are zero on the boundary nodes. With embedded boundaries, the filter does not mix
+    values across the edges where the solver does not update the electric field (inside and on the embedded
+    boundaries), and the electron current is taken as zero there. Only supported in Cartesian geometry, with at most
     4 passes.
 
 .. pp:param:: hybrid_pic_model.hall_filter_bref

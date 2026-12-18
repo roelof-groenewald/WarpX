@@ -390,16 +390,75 @@ namespace
         }
     }
 
+    /** (a - ai) interpolated from the points of an E-like component to node
+     *  (i, j, k), with the points that the solver does not update (u = 0)
+     *  counted as zero. cc: directions in which the component is
+     *  cell-centered. */
+    AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
+    amrex::Real InterpUpdated (
+        amrex::Array4<amrex::Real const> const& a, amrex::Array4<amrex::Real const> const& ai,
+        amrex::Array4<int const> const& u, amrex::GpuArray<int, 3> const& cc,
+        int i, int j, int k) noexcept
+    {
+        amrex::Real sum = 0._rt;
+        for (int oi = 0; oi <= cc[0]; ++oi) {
+            for (int oj = 0; oj <= cc[1]; ++oj) {
+                for (int ok = 0; ok <= cc[2]; ++ok) {
+                    if (u(i - oi, j - oj, k - ok)) {
+                        sum += a(i - oi, j - oj, k - ok) - ai(i - oi, j - oj, k - ok);
+                    }
+                }
+            }
+        }
+        return std::ldexp(sum, -(cc[0] + cc[1] + cc[2]));
+    }
+
+    /** The edges of the nodal grid of ba, on ng guard layers, whose E point
+     *  the solver updates (eb_update_E): component d is 1 on the edge from
+     *  each node up in direction d if that E point is updated, 0 otherwise. */
+    std::unique_ptr<amrex::iMultiFab> MakeHallFilterEBEdges (
+        std::array< std::unique_ptr<amrex::iMultiFab>,3 > const& eb_update_E,
+        amrex::BoxArray const& ba, amrex::DistributionMapping const& dm,
+        amrex::IntVect const& ng, amrex::Geometry const& geom)
+    {
+        auto edges = std::make_unique<amrex::iMultiFab>(ba, dm, AMREX_SPACEDIM, ng);
+        edges->setVal(0);
+        auto const& e = edges->arrays();
+        for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+            // the E component along direction d, cell-centered in d: its point
+            // (i, j, k) lies on the edge from node (i, j, k) up in d
+            amrex::iMultiFab const& update = *eb_update_E[NormalComponent(d)];
+            WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
+                update.boxArray().CellEqual(ba) && update.DistributionMap() == dm
+                && update.ixType().cellCentered(d) && update.nGrowVect()[d] >= 1,
+                "CalculateFilteredHallTerm: eb_update_E does not match the nodal grids.");
+            auto const& u = update.const_arrays();
+            amrex::ParallelFor(*edges, amrex::IntVect(0),
+                [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) {
+                    e[b](i, j, k, d) = (u[b](i, j, k) != 0) ? 1 : 0;
+                });
+        }
+        edges->FillBoundary(geom.periodicity());
+        return edges;
+    }
+
     /** Weights of FieldAlignedFilterAt on the valid and guard nodes of wt_mf,
      *  from the products of the filter direction cc (from component ccomp on)
      *  on the nodes of in_mf, which covers at least the same nodes. Edges and
-     *  cells outside the domain, or not covered by in_mf, get zero weight. */
+     *  cells outside the domain, or not covered by in_mf, get zero weight.
+     *  With eb_edges (MakeHallFilterEBEdges, on the nodes of in_mf), so do the
+     *  edges whose E point the solver does not update and the cells with such
+     *  an edge, which separates the nodes inside embedded boundaries from the
+     *  others, as the domain boundaries do. */
     void MakeFieldAlignedFilterWeights (
         amrex::MultiFab& wt_mf, amrex::MultiFab const& in_mf, int ccomp,
-        HallFilterDomain const& dom)
+        HallFilterDomain const& dom, amrex::iMultiFab const* eb_edges)
     {
         auto const& wt = wt_mf.arrays();
         auto const& cc = in_mf.const_arrays();
+        bool const has_eb = (eb_edges != nullptr);
+        amrex::MultiArray4<int const> em;
+        if (has_eb) { em = eb_edges->const_arrays(); }
         amrex::ParallelFor(wt_mf, wt_mf.nGrowVect(),
             [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) {
                 int const p[3] = {i, j, k};
@@ -408,7 +467,8 @@ namespace
                     int q[3] = {i, j, k};
                     q[d] += 1;
                     amrex::Real w = 0._rt;
-                    if (node_inside && dom.EdgeInside(d, p) && cc[b].contains(q[0], q[1], q[2])) {
+                    if (node_inside && dom.EdgeInside(d, p) && cc[b].contains(q[0], q[1], q[2])
+                        && (!has_eb || em[b](i, j, k, d) != 0)) {
                         // 1/4 (edge average of c_d^2)
                         w = 0.125_rt * (cc[b](i, j, k, ccomp + d) + cc[b](q[0], q[1], q[2], ccomp + d));
                     }
@@ -419,8 +479,20 @@ namespace
                 // 1/4 (cell average of c_d c_e), times 1/2^(D-1) for each of the
                 // two cell gradients, which average the differences over 2^(D-1) edges
                 constexpr amrex::Real factor = 0.25_rt / ncorner * (2._rt / ncorner) * (2._rt / ncorner);
-                bool const cell_inside = dom.CellInside(p)
+                bool cell_inside = dom.CellInside(p)
                     && cc[b].contains(i + 1, (AMREX_SPACEDIM > 1) ? j + 1 : j, (AMREX_SPACEDIM > 2) ? k + 1 : k);
+                if (has_eb && cell_inside) {
+                    // every edge of the cell: in direction d, from the corners
+                    // with offset 0 in d
+                    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                        for (int corner = 0; corner < ncorner; ++corner) {
+                            if ((corner >> d) & 1) { continue; }
+                            int q[3] = {i, j, k};
+                            for (int e = 0; e < AMREX_SPACEDIM; ++e) { q[e] += (corner >> e) & 1; }
+                            cell_inside = cell_inside && em[b](q[0], q[1], q[2], d) != 0;
+                        }
+                    }
+                }
                 for (int x = AMREX_SPACEDIM; x < hall_filter_ncoef; ++x) {
                     amrex::Real w = 0._rt;
                     if (cell_inside) {
@@ -458,6 +530,11 @@ namespace
      *  boundary nodes before and after each pass, which keeps S symmetric.
      *  With holmstrom_vacuum_region, the Hall term is zero on vacuum nodes
      *  before the outer filter, as it is on vacuum edges without the filter.
+     *  With embedded boundaries, the filter has zero weight on the edges whose
+     *  E point the solver does not update and on the cells next to them, so
+     *  that it does not mix values across the embedded boundaries, and J_e is
+     *  zero on those E points, where J is not calculated. S stays symmetric
+     *  and keeps a uniform field unchanged next to the embedded boundaries.
      *  The inputs are exchanged once, to 2 npass guard layers beyond those of
      *  E_hall; the passes then run on one layer fewer each, each kernel
      *  launched once for all boxes. */
@@ -470,6 +547,7 @@ namespace
         bool include_external_fields,
         amrex::MultiFab const& rhofield, amrex::Real rho_floor,
         HybridPICModel const* hybrid_model,
+        std::array< std::unique_ptr<amrex::iMultiFab>,3 > const& eb_update_E,
         amrex::Geometry const& geom)
     {
         using ablastr::coarsen::sample::Interp;
@@ -501,6 +579,16 @@ namespace
         // E_hall is also needed on its guard nodes
         amrex::IntVect const ng_E = E_hall_nodal_mf.nGrowVect();
         amrex::MultiFab in_mf(ba, dm, icc + hall_filter_ncoef, ng_E + nlayers);
+        bool const has_eb = EB::enabled();
+        amrex::iMultiFab const* eb_edges = nullptr;
+        if (has_eb) {
+            auto& cached = hybrid_model->m_hall_filter_eb_edges;
+            if (!cached || !(cached->boxArray() == ba) || !(cached->DistributionMap() == dm)
+                || cached->nGrowVect() != in_mf.nGrowVect()) {
+                cached = MakeHallFilterEBEdges(eb_update_E, ba, dm, in_mf.nGrowVect(), geom);
+            }
+            eb_edges = cached.get();
+        }
         {
             auto const& in = in_mf.arrays();
             auto const& Jx = Jfield[0]->const_arrays();
@@ -519,16 +607,36 @@ namespace
                 By_ext = Bfield_external[1]->const_arrays();
                 Bz_ext = Bfield_external[2]->const_arrays();
             }
+            // With embedded boundaries, J_e is zero on the E points that the
+            // solver does not update, where J is not calculated.
+            amrex::MultiArray4<int const> ux, uy, uz;
+            amrex::GpuArray<amrex::GpuArray<int, 3>, 3> eb_cc{};
+            if (has_eb) {
+                ux = eb_update_E[0]->const_arrays();
+                uy = eb_update_E[1]->const_arrays();
+                uz = eb_update_E[2]->const_arrays();
+                for (int n = 0; n < 3; ++n) {
+                    for (int d = 0; d < AMREX_SPACEDIM; ++d) {
+                        eb_cc[n][d] = eb_update_E[n]->ixType().cellCentered(d) ? 1 : 0;
+                    }
+                }
+            }
             amrex::ParallelFor(in_mf, amrex::IntVect(0),
                 [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) {
                     int const p[3] = {i, j, k};
-                    amrex::Real Je[3] = {
-                        Interp(Jx[b], Jx_stag, nodal, coarsen, i, j, k, 0)
-                            - Interp(Jix[b], Jx_stag, nodal, coarsen, i, j, k, 0),
-                        Interp(Jy[b], Jy_stag, nodal, coarsen, i, j, k, 0)
-                            - Interp(Jiy[b], Jy_stag, nodal, coarsen, i, j, k, 0),
-                        Interp(Jz[b], Jz_stag, nodal, coarsen, i, j, k, 0)
-                            - Interp(Jiz[b], Jz_stag, nodal, coarsen, i, j, k, 0)};
+                    amrex::Real Je[3];
+                    if (has_eb) {
+                        Je[0] = InterpUpdated(Jx[b], Jix[b], ux[b], eb_cc[0], i, j, k);
+                        Je[1] = InterpUpdated(Jy[b], Jiy[b], uy[b], eb_cc[1], i, j, k);
+                        Je[2] = InterpUpdated(Jz[b], Jiz[b], uz[b], eb_cc[2], i, j, k);
+                    } else {
+                        Je[0] = Interp(Jx[b], Jx_stag, nodal, coarsen, i, j, k, 0)
+                            - Interp(Jix[b], Jx_stag, nodal, coarsen, i, j, k, 0);
+                        Je[1] = Interp(Jy[b], Jy_stag, nodal, coarsen, i, j, k, 0)
+                            - Interp(Jiy[b], Jy_stag, nodal, coarsen, i, j, k, 0);
+                        Je[2] = Interp(Jz[b], Jz_stag, nodal, coarsen, i, j, k, 0)
+                            - Interp(Jiz[b], Jz_stag, nodal, coarsen, i, j, k, 0);
+                    }
                     dom.ZeroTangentialOnPEC(p, Je);
                     amrex::Real B[3] = {
                         Interp(Bx[b], Bx_stag, nodal, coarsen, i, j, k, 0),
@@ -574,7 +682,7 @@ namespace
         // weights of the edges and cells, on the nodes of the passes and one
         // layer beyond
         amrex::MultiFab wt_mf(ba, dm, hall_filter_ncoef, ng_E + nlayers);
-        MakeFieldAlignedFilterWeights(wt_mf, in_mf, icc, dom);
+        MakeFieldAlignedFilterWeights(wt_mf, in_mf, icc, dom, eb_edges);
         auto const& wt = wt_mf.const_arrays();
 
         // Passes 1 to npass filter J_e and rho together, the last one also
@@ -1756,7 +1864,7 @@ void FiniteDifferenceSolver::HybridPICSolveECartesian (
     if (hybrid_model->UseHallFilter()) {
         CalculateFilteredHallTerm(
             enE_nodal_mf, Jfield, Jifield, Bfield, Bfield_external,
-            include_external_fields, rhofield, rho_floor, hybrid_model, geom);
+            include_external_fields, rhofield, rho_floor, hybrid_model, eb_update_E, geom);
     } else {
         // Loop through the grids, and over the tiles within each grid for the
         // initial, nodal calculation of E

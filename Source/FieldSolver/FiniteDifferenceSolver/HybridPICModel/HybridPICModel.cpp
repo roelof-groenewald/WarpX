@@ -2361,6 +2361,65 @@ void HybridPICModel::BfieldEvolve (
         }
     }
 
+    // MEASUREMENT: compute the inputs of the Hall-term filter in the RK4
+    // stages on the guard cells of each box, from B, J_i and rho, instead of
+    // exchanging them. Each stage then reads B 2 npass + 1 guard layers beyond
+    // those it writes, which the B exchange must cover (twice that with the
+    // wide halo). Enabled with the environment variable
+    // WARPX_HYBRID_LOCAL_FILTER=1, which also allocates the guard cells.
+    m_local_filter = false;
+    {
+        auto& warpx = WarpX::GetInstance();
+        char const* env = std::getenv("WARPX_HYBRID_LOCAL_FILTER");
+        bool const requested = env && std::atoi(env) > 0;
+        std::string reason;
+#if defined(WARPX_DIM_RZ) || defined(WARPX_DIM_RCYLINDER) || defined(WARPX_DIM_RSPHERE)
+        reason = "radial geometry";
+#else
+        int const need = (m_wide_halo ? 2 : 1) * (2 * m_hall_filter_npass + 1);
+        IntVect const ng_need(need);
+        if (!UseHallFilter()) { reason = "Hall filter off"; }
+        else if (WarpX::grid_type != GridType::Staggered) { reason = "collocated grid"; }
+        else if (warpx.finestLevel() > 0) { reason = "mesh refinement"; }
+        else if (use_rkf45) { reason = "RKF45"; }
+        else if (!ng.allGE(ng_need)) {
+            reason = "B is exchanged on fewer than " + std::to_string(need) + " guard cells";
+        }
+        else {
+            bool enough = rhofield[lev]->nGrowVect().allGE(ng_need) &&
+                warpx.m_fields.get(FieldType::hybrid_electron_pressure_fp, lev)->nGrowVect().allGE(ng_need);
+            for (int d = 0; d < 3; ++d) {
+                enough = enough && Bfield[lev][d]->nGrowVect().allGE(ng_need) &&
+                    Efield[lev][d]->nGrowVect().allGE(ng_need) &&
+                    Jfield[lev][d]->nGrowVect().allGE(ng_need) &&
+                    warpx.m_fields.get(FieldType::hybrid_current_fp_plasma,
+                        ablastr::fields::Direction{d}, lev)->nGrowVect().allGE(ng_need);
+                if (EB::enabled()) {
+                    enough = enough && eb_update_E[lev][d]->nGrowVect().allGE(ng_need);
+                }
+                if (m_has_external_current) {
+                    enough = enough && warpx.m_fields.get(FieldType::hybrid_current_fp_external,
+                        ablastr::fields::Direction{d}, lev)->nGrowVect().allGE(ng_need);
+                }
+                if (m_add_external_fields) {
+                    enough = enough && warpx.m_fields.get(FieldType::hybrid_B_fp_external,
+                        ablastr::fields::Direction{d}, lev)->nGrowVect().allGE(ng_need);
+                }
+            }
+            if (!enough) {
+                reason = "a field has fewer than " + std::to_string(need) + " guard cells";
+            }
+        }
+#endif
+        m_local_filter = requested && reason.empty();
+        static bool reported = false;
+        if (requested && !reported) {
+            amrex::Print() << "Hybrid-PIC local Hall-filter inputs: "
+                           << (m_local_filter ? std::string("ON") : "OFF (" + reason + ")") << "\n";
+            reported = true;
+        }
+    }
+
     // Make copies of the current B-field multifabs (at t = n) since the
     // starting B-field is needed for the integration logic.
     // We also store the initial B-field from the start of this integration step
@@ -2528,8 +2587,13 @@ void HybridPICModel::BfieldEvolveRK4 (
     // layer and skip the B exchange. The exchange after stages 2 and 4 is
     // moved after the combination kernels, so that the guard cells of the
     // combined B come from neighboring valid cells.
+    // With local filter inputs, each stage reads B 2 npass + 1 guard layers
+    // beyond those it writes instead of one, so stages 1 and 3 are computed on
+    // that many extra layers.
     bool const wide = m_wide_halo;
-    int const ngrow = wide ? 1 : 0;
+    bool const local = m_local_filter;
+    int const reach = local ? 2 * m_hall_filter_npass + 1 : 1;
+    int const ngrow = wide ? reach : 0;
     bool const exchange = !wide;
     auto ExchangeB = [&] () {
         BL_PROFILE("HybridPIC::RK4_wide_halo_FillBoundaryB");
@@ -2543,7 +2607,7 @@ void HybridPICModel::BfieldEvolveRK4 (
     // Step 1:
     FieldPush(
         Bfield, Efield, Jfield, rhofield, eb_update_E,
-        0.5_rt*dt, subcycling_half, ng, nodal_sync, ngrow, exchange
+        0.5_rt*dt, subcycling_half, ng, nodal_sync, ngrow, exchange, local
     );
 
     // The Bfield is now given by:
@@ -2559,7 +2623,7 @@ void HybridPICModel::BfieldEvolveRK4 (
     // Step 2:
     FieldPush(
         Bfield, Efield, Jfield, rhofield, eb_update_E,
-        0.5_rt*dt, subcycling_half, ng, nodal_sync, 0, exchange
+        0.5_rt*dt, subcycling_half, ng, nodal_sync, 0, exchange, local
     );
 
     // The Bfield is now given by:
@@ -2625,7 +2689,7 @@ void HybridPICModel::BfieldEvolveRK4 (
     // Step 3:
     FieldPush(
         Bfield, Efield, Jfield, rhofield, eb_update_E,
-        dt, subcycling_half, ng, nodal_sync, ngrow, exchange
+        dt, subcycling_half, ng, nodal_sync, ngrow, exchange, local
     );
 
     // The Bfield is now given by:
@@ -2641,7 +2705,7 @@ void HybridPICModel::BfieldEvolveRK4 (
     // Step 4:
     FieldPush(
         Bfield, Efield, Jfield, rhofield, eb_update_E,
-        0.5_rt*dt, subcycling_half, ng, nodal_sync, 0, exchange
+        0.5_rt*dt, subcycling_half, ng, nodal_sync, 0, exchange, local
     );
 
     // The Bfield is now given by:
@@ -3067,17 +3131,23 @@ void HybridPICModel::FieldPush (
     ablastr::fields::MultiLevelScalarField const& rhofield,
     amrex::Vector<std::array< std::unique_ptr<amrex::iMultiFab>,3 > >& eb_update_E,
     amrex::Real dt, SubcyclingHalf subcycling_half,
-    IntVect ng, std::optional<bool> nodal_sync, int ngrow, bool exchange )
+    IntVect ng, std::optional<bool> nodal_sync, int ngrow, bool exchange,
+    bool local_filter )
 {
     auto& warpx = WarpX::GetInstance();
 
     amrex::Real const t_old = warpx.gett_old(0);
 
-    // Calculate J = curl x B / mu0 - J_ext
-    CalculatePlasmaCurrent(Bfield, eb_update_E, ngrow);
+    // Calculate J = curl x B / mu0 - J_ext. With local filter inputs, J is
+    // needed as far out as the Hall-term filter reads it, 2 npass guard
+    // layers beyond E.
+    int const ngrow_J = local_filter ? ngrow + 2 * m_hall_filter_npass : ngrow;
+    CalculatePlasmaCurrent(Bfield, eb_update_E, ngrow_J);
 
     // Calculate the E-field from Ohm's law
+    m_hall_filter_local_inputs = local_filter;
     HybridPICSolveE(Efield, Jfield, Bfield, rhofield, eb_update_E, true, ngrow);
+    m_hall_filter_local_inputs = false;
     // Call FillBoundary if a collocated grid is used followed by the boundary
     // application (for the same reason as with the B-field below)
     if (Bz_IndexType[0] == Ez_IndexType[0]) {

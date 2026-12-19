@@ -205,7 +205,7 @@ public:
         amrex::Vector<std::array< std::unique_ptr<amrex::iMultiFab>,3 > >& eb_update_E,
         amrex::Real dt, SubcyclingHalf subcycling_half,
         amrex::IntVect ng, std::optional<bool> nodal_sync,
-        int ngrow = 0, bool exchange = true);
+        int ngrow = 0, bool exchange = true, bool local_filter = false);
 
     /**
      * \brief
@@ -480,6 +480,13 @@ public:
     // MEASUREMENT: compute RK4 stages 1 and 3 on one extra guard layer and
     // exchange B once per two stages (set per step in BfieldEvolve).
     bool m_wide_halo = false;
+    // MEASUREMENT: compute the inputs of the Hall-term filter in the RK4
+    // stages on the guard cells of each box instead of exchanging them (set
+    // per step in BfieldEvolve).
+    bool m_local_filter = false;
+    // Whether the current E-solve computes the inputs of the Hall-term filter
+    // on the guard cells of each box (set by FieldPush).
+    bool m_hall_filter_local_inputs = false;
 
     /** Intervals to use RKF45 integrator and to update substeps parameter */
     ablastr::utils::text::IntervalsParser m_rkf45_intervals;

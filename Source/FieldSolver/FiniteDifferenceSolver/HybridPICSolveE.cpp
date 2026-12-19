@@ -28,6 +28,7 @@
 #include <ablastr/utils/Communication.H>
 
 #include <AMReX_Array.H>
+#include <AMReX_BLProfiler.H>
 #include <AMReX_Box.H>
 #include <AMReX_Geometry.H>
 #include <AMReX_GpuDevice.H>
@@ -536,8 +537,9 @@ namespace
      *  zero on those E points, where J is not calculated. S stays symmetric
      *  and keeps a uniform field unchanged next to the embedded boundaries.
      *  The inputs are exchanged once, to 2 npass guard layers beyond those of
-     *  E_hall; the passes then run on one layer fewer each, each kernel
-     *  launched once for all boxes. */
+     *  E_hall, or, with m_hall_filter_local_inputs, computed there from the
+     *  guard cells of the fields; the passes then run on one layer fewer
+     *  each, each kernel launched once for all boxes. */
     void CalculateFilteredHallTerm (
         amrex::MultiFab& E_hall_nodal_mf,
         ablastr::fields::VectorField const& Jfield,
@@ -584,10 +586,27 @@ namespace
         if (has_eb) {
             auto& cached = hybrid_model->m_hall_filter_eb_edges;
             if (!cached || !(cached->boxArray() == ba) || !(cached->DistributionMap() == dm)
-                || cached->nGrowVect() != in_mf.nGrowVect()) {
+                || !cached->nGrowVect().allGE(in_mf.nGrowVect())) {
                 cached = MakeHallFilterEBEdges(eb_update_E, ba, dm, in_mf.nGrowVect(), geom);
             }
             eb_edges = cached.get();
+        }
+        // The inputs are computed on the valid nodes and exchanged, or, with
+        // local_inputs, computed on the guard nodes too, from the guard cells
+        // of J, J_i, B and rho, which must then be valid as far out.
+        bool const local_inputs = hybrid_model->m_hall_filter_local_inputs;
+        if (local_inputs) {
+            amrex::IntVect const ng_in = in_mf.nGrowVect();
+            bool enough = rhofield.nGrowVect().allGE(ng_in);
+            for (int n = 0; n < 3; ++n) {
+                enough = enough && Jfield[n]->nGrowVect().allGE(ng_in + 1)
+                    && Jifield[n]->nGrowVect().allGE(ng_in + 1)
+                    && Bfield[n]->nGrowVect().allGE(ng_in + 1)
+                    && (!include_external_fields || Bfield_external[n]->nGrowVect().allGE(ng_in + 1))
+                    && (!has_eb || eb_update_E[n]->nGrowVect().allGE(ng_in + 1));
+            }
+            WARPX_ALWAYS_ASSERT_WITH_MESSAGE(enough,
+                "CalculateFilteredHallTerm: the local filter inputs need more guard cells.");
         }
         {
             auto const& in = in_mf.arrays();
@@ -621,9 +640,11 @@ namespace
                     }
                 }
             }
-            amrex::ParallelFor(in_mf, amrex::IntVect(0),
+            amrex::ParallelFor(in_mf, local_inputs ? in_mf.nGrowVect() : amrex::IntVect(0),
                 [=] AMREX_GPU_DEVICE (int b, int i, int j, int k) {
                     int const p[3] = {i, j, k};
+                    // the filter does not read nodes outside the domain
+                    if (!dom.Contains(p)) { return; }
                     amrex::Real Je[3];
                     if (has_eb) {
                         Je[0] = InterpUpdated(Jx[b], Jix[b], ux[b], eb_cc[0], i, j, k);
@@ -677,8 +698,11 @@ namespace
                     }
                 });
         }
-        ablastr::utils::communication::FillBoundary(
-            in_mf, in_mf.nGrowVect(), WarpX::do_single_precision_comms, geom.periodicity());
+        if (!local_inputs) {
+            BL_PROFILE("HybridPIC::HallFilter_FillBoundary");
+            ablastr::utils::communication::FillBoundary(
+                in_mf, in_mf.nGrowVect(), WarpX::do_single_precision_comms, geom.periodicity());
+        }
         // weights of the edges and cells, on the nodes of the passes and one
         // layer beyond
         amrex::MultiFab wt_mf(ba, dm, hall_filter_ncoef, ng_E + nlayers);

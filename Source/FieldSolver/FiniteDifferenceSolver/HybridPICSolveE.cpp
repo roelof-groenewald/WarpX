@@ -552,6 +552,7 @@ namespace
         std::array< std::unique_ptr<amrex::iMultiFab>,3 > const& eb_update_E,
         amrex::Geometry const& geom)
     {
+        BL_PROFILE("HybridPIC::HallFilter");
         using ablastr::coarsen::sample::Interp;
 
         amrex::GpuArray<int, 3> const& Jx_stag = hybrid_model->Jx_IndexType;
@@ -587,6 +588,7 @@ namespace
             auto& cached = hybrid_model->m_hall_filter_eb_edges;
             if (!cached || !(cached->boxArray() == ba) || !(cached->DistributionMap() == dm)
                 || !cached->nGrowVect().allGE(in_mf.nGrowVect())) {
+                BL_PROFILE("HybridPIC::HallFilter_EBEdges");
                 cached = MakeHallFilterEBEdges(eb_update_E, ba, dm, in_mf.nGrowVect(), geom);
             }
             eb_edges = cached.get();
@@ -609,6 +611,7 @@ namespace
                 "CalculateFilteredHallTerm: the local filter inputs need more guard cells.");
         }
         {
+            BL_PROFILE("HybridPIC::HallFilter_Inputs");
             auto const& in = in_mf.arrays();
             auto const& Jx = Jfield[0]->const_arrays();
             auto const& Jy = Jfield[1]->const_arrays();
@@ -706,7 +709,10 @@ namespace
         // weights of the edges and cells, on the nodes of the passes and one
         // layer beyond
         amrex::MultiFab wt_mf(ba, dm, hall_filter_ncoef, ng_E + nlayers);
-        MakeFieldAlignedFilterWeights(wt_mf, in_mf, icc, dom, eb_edges);
+        {
+            BL_PROFILE("HybridPIC::HallFilter_Weights");
+            MakeFieldAlignedFilterWeights(wt_mf, in_mf, icc, dom, eb_edges);
+        }
         auto const& wt = wt_mf.const_arrays();
 
         // Passes 1 to npass filter J_e and rho together, the last one also
@@ -717,6 +723,7 @@ namespace
         std::array<std::unique_ptr<amrex::MultiFab>, 2> tmp_q, tmp_h;
         amrex::MultiFab const* src = &in_mf;
         for (int r = 1; r < npass; ++r) {
+            BL_PROFILE("HybridPIC::HallFilter_SmoothJrho");
             auto& dst = tmp_q[r % 2];
             if (!dst) { dst = std::make_unique<amrex::MultiFab>(ba, dm, 4, ng_E + nlayers - 1); }
             auto const& q = dst->arrays();
@@ -738,6 +745,7 @@ namespace
 
         amrex::MultiFab h_mf(ba, dm, 3, ng_E + npass);
         {
+            BL_PROFILE("HybridPIC::HallFilter_HallTerm");
             auto const& h = h_mf.arrays();
             auto const& s = src->const_arrays();
             auto const& in = in_mf.const_arrays();
@@ -766,6 +774,7 @@ namespace
 
         src = &h_mf;
         for (int r = npass + 1; r <= nlayers; ++r) {
+            BL_PROFILE("HybridPIC::HallFilter_SmoothHall");
             amrex::MultiFab* dst = &E_hall_nodal_mf;
             if (r < nlayers) {
                 auto& t = tmp_h[r % 2];
@@ -1890,6 +1899,7 @@ void FiniteDifferenceSolver::HybridPICSolveECartesian (
             enE_nodal_mf, Jfield, Jifield, Bfield, Bfield_external,
             include_external_fields, rhofield, rho_floor, hybrid_model, eb_update_E, geom);
     } else {
+        BL_PROFILE("HybridPIC::SolveE_NodalHall");
         // Loop through the grids, and over the tiles within each grid for the
         // initial, nodal calculation of E
 #ifdef AMREX_USE_OMP
@@ -1970,6 +1980,7 @@ void FiniteDifferenceSolver::HybridPICSolveECartesian (
         }
     }
 
+    BL_PROFILE("HybridPIC::SolveE_Yee");
     // Loop through the grids, and over the tiles within each grid again
     // for the Yee grid calculation of the E field
 #ifdef AMREX_USE_OMP

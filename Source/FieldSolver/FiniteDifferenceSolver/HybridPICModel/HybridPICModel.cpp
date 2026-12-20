@@ -736,11 +736,15 @@ void HybridPICModel::CalculatePlasmaCurrent (
 
     auto& warpx = WarpX::GetInstance();
     ablastr::fields::VectorField current_fp_plasma = warpx.m_fields.get_alldirs(FieldType::hybrid_current_fp_plasma, lev);
-    warpx.get_pointer_fdtd_solver_fp(lev)->CalculateCurrentAmpere(
-        current_fp_plasma, Bfield, eb_update_E, lev, ngrow
-    );
+    {
+        ABLASTR_PROFILE("HybridPIC::CalculateCurrentAmpere");
+        warpx.get_pointer_fdtd_solver_fp(lev)->CalculateCurrentAmpere(
+            current_fp_plasma, Bfield, eb_update_E, lev, ngrow
+        );
+    }
 
     if (m_has_external_current) {
+        ABLASTR_PROFILE("HybridPIC::SubtractExternalCurrent");
         // Subtract external current from "Ampere" current calculated above. Note
         // we need to include ngrow+1 ghost cells since later we will interpolate
         // the plasma current to a nodal grid.
@@ -815,6 +819,7 @@ void HybridPICModel::HybridPICSolveE (
         *electron_pressure_fp, eb_update_E, lev, this, solve_for_Faraday, ngrow
     );
     amrex::Real const time = warpx.gett_old(0) + warpx.getdt(0);
+    ABLASTR_PROFILE("HybridPIC::ApplyEfieldBoundary");
     warpx.ApplyEfieldBoundary(lev, patch_type, time);
 }
 

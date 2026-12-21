@@ -219,16 +219,6 @@ void SemiImplicitDarwin::Define ( WarpX*  a_WarpX, bool from_restart)
         m_pc_type == PreconditionerType::pc_darwin_mlmg,
         "The semi-implicit Darwin solver only supports pc_darwin_mlmg as "
         "the GMRES preconditioner (amrex_gmres.pc_type).");
-    // The MLMG preconditioner solves over the whole box and does not know
-    // about the embedded boundary, so it is not used with one.
-    if (EB::enabled() && m_pc_type == PreconditionerType::pc_darwin_mlmg) {
-        ablastr::warn_manager::WMRecordWarning("Semi-implicit Darwin",
-            "The pc_darwin_mlmg preconditioner does not support embedded "
-            "boundaries: no preconditioner is used.",
-            ablastr::warn_manager::WarnPriority::medium);
-        m_pc_type = PreconditionerType::none;
-    }
-
     // Define the linear operator (this also allocates the scratch space it
     // uses to evaluate the operator on each GMRES iteration)
     m_linear_function = std::make_unique<DarwinLinearFieldOperator>();
@@ -885,6 +875,40 @@ void SemiImplicitDarwin::ApplyScaledMassMatrices (
             rhs[lev][0]->FillBoundaryAndSync(m_WarpX->Geom(lev).periodicity());
             rhs[lev][1]->FillBoundaryAndSync(m_WarpX->Geom(lev).periodicity());
             rhs[lev][2]->FillBoundaryAndSync(m_WarpX->Geom(lev).periodicity());
+        }
+    }
+}
+
+void SemiImplicitDarwin::ComputeEBMaskCC ( amrex::MultiFab& a_mask_x_cc,
+                                           amrex::MultiFab& a_mask_y_cc,
+                                           amrex::MultiFab& a_mask_z_cc ) const
+{
+    BL_PROFILE("SemiImplicitDarwin::ComputeEBMaskCC()");
+
+    const int lev = 0;
+    amrex::MultiFab* const mask_cc[3] = {&a_mask_x_cc, &a_mask_y_cc, &a_mask_z_cc};
+    if (!EB::enabled()) {
+        for (auto* m : mask_cc) { m->setVal(0.0); }
+        return;
+    }
+
+    // Z shares B's staggering, so the B update flags mark the faces that are
+    // not unknowns. Read them at the cell-centered index (i,j,k), the same
+    // index identification that DarwinMLMGPC uses for Z.
+    auto const& eb_update_B = m_WarpX->GetEBUpdateBFlag_fp()[lev];
+    for (int comp = 0; comp < 3; ++comp) {
+#ifdef AMREX_USE_OMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
+        for (amrex::MFIter mfi(*mask_cc[comp], amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi)
+        {
+            const amrex::Box& tbx = mfi.tilebox();
+            amrex::Array4<amrex::Real> const& mask = mask_cc[comp]->array(mfi);
+            amrex::Array4<const int> const& update = eb_update_B[comp]->const_array(mfi);
+            amrex::ParallelFor(tbx, [=] AMREX_GPU_DEVICE (int i, int j, int k)
+            {
+                mask(i,j,k) = (update(i,j,k) == 0) ? 1.0_rt : 0.0_rt;
+            });
         }
     }
 }

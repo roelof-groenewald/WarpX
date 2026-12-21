@@ -240,7 +240,10 @@ The magnetic field on masked faces does not change in time: all their edges are 
 constant, as expected for a perfect conductor. The magnetic field inside the conductor does not enter the linear system, but
 particles in the cut cells next to the wall gather it, so the initial :math:`\boldsymbol{B}` is set inside the EB as well.
 
-The multigrid preconditioner is not used with an EB, and EBs cannot be combined with PEC domain boundaries.
+With an EB, the multigrid preconditioner holds :math:`\boldsymbol{Z}` near zero on the masked faces, and applies at
+each face of the staircase wall the same conditions as at PEC walls: Dirichlet for the component of
+:math:`\boldsymbol{Z}` normal to the face, Neumann for the tangential components. EBs cannot be combined with PEC
+domain boundaries.
 
 .. bibliography::
     :keyprefix: dw-

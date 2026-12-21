@@ -115,6 +115,17 @@ public:
                                      amrex::MultiFab& a_chi_zz_cc ) const;
 
     /**
+     * \brief Cell-centered masks of the embedded boundary for each Z
+     *  component: 1 where the face is masked by the EB update flags of B (not
+     *  an unknown of the solve), 0 elsewhere, read at the cell-centered index
+     *  (same index identification as ComputeScaledMassMatrixCC). All zero
+     *  without an embedded boundary.
+     */
+    void ComputeEBMaskCC ( amrex::MultiFab& a_mask_x_cc,
+                           amrex::MultiFab& a_mask_y_cc,
+                           amrex::MultiFab& a_mask_z_cc ) const;
+
+    /**
      * \brief Domain mean of the (2 mu0/dt)-scaled row sums of the diagonal
      *  mass-matrix blocks (see ComputeScaledMassMatrixCC), averaged over the
      *  three blocks, computed in a single reduction without storing them.

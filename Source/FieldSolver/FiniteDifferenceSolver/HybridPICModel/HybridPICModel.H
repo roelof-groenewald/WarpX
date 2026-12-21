@@ -36,6 +36,7 @@
 #include <AMReX_DistributionMapping.H>
 #include <AMReX_Enum.H>
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <optional>
@@ -487,6 +488,17 @@ public:
     // Whether the current E-solve computes the inputs of the Hall-term filter
     // on the guard cells of each box (set by FieldPush).
     bool m_hall_filter_local_inputs = false;
+
+    /** MEASUREMENT: number of guard layers of B that one RK4 stage reads
+     *  beyond the layers of B that it updates. The curl of B and the Hall
+     *  term reach one layer; local filter inputs reach 2 npass + 1, and the
+     *  Laplacian of J in the hyper-resistive term reaches 2. */
+    [[nodiscard]] int RK4StageReach (bool local_filter) const
+    {
+        int reach = local_filter ? 2 * m_hall_filter_npass + 1 : 1;
+        if (m_include_hyper_resistivity_term) { reach = std::max(reach, 2); }
+        return reach;
+    }
 
     /** Intervals to use RKF45 integrator and to update substeps parameter */
     ablastr::utils::text::IntervalsParser m_rkf45_intervals;

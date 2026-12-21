@@ -2319,27 +2319,33 @@ void HybridPICModel::BfieldEvolve (
 {
     bool use_rkf45 = DoRKF45(step);
 
-    // MEASUREMENT: each RK4 stage reads B one guard layer further out than it
-    // writes, so with two consistent guard layers one exchange can serve two
-    // stages. Enabled with the environment variable WARPX_HYBRID_WIDE_HALO=1.
+    // MEASUREMENT: each RK4 stage reads B RK4StageReach guard layers further
+    // out than it writes, so with twice as many consistent guard layers one
+    // exchange can serve two stages. Enabled with the environment variable
+    // WARPX_HYBRID_WIDE_HALO=1. The guard cells are checked here for the
+    // reach without local filter inputs (1, or 2 with hyper-resistivity), so
+    // that the wide halo stays valid when the local inputs are refused; the
+    // check of the local inputs covers their larger reach.
     m_wide_halo = false;
     {
         auto& warpx = WarpX::GetInstance();
         char const* env = std::getenv("WARPX_HYBRID_WIDE_HALO");
         bool const requested = env && std::atoi(env) > 0;
         std::string reason;
+        int const nwide = 2 * RK4StageReach(false);
 #if defined(WARPX_DIM_RZ) || defined(WARPX_DIM_RCYLINDER) || defined(WARPX_DIM_RSPHERE)
         reason = "radial geometry";
 #else
         if (WarpX::grid_type != GridType::Staggered) { reason = "collocated grid"; }
-        else if (m_include_hyper_resistivity_term) { reason = "hyper-resistivity"; }
         else if (m_has_per_species_eta) { reason = "per-species resistivity"; }
         else if (warpx.DoPML()) { reason = "PML"; }
         else if (warpx.finestLevel() > 0) { reason = "mesh refinement"; }
         else if (use_rkf45) { reason = "RKF45"; }
-        else if (ng.min() < 2) { reason = "E/B have fewer than 2 guard cells"; }
+        else if (ng.min() < nwide) {
+            reason = "E/B have fewer than " + std::to_string(nwide) + " guard cells";
+        }
         else {
-            IntVect const need(2);
+            IntVect const need(nwide);
             bool enough = rhofield[lev]->nGrowVect().allGE(need) &&
                 warpx.m_fields.get(FieldType::hybrid_electron_pressure_fp, lev)->nGrowVect().allGE(need);
             for (int d = 0; d < 3; ++d) {
@@ -2354,7 +2360,10 @@ void HybridPICModel::BfieldEvolve (
                         ablastr::fields::Direction{d}, lev)->nGrowVect().allGE(need);
                 }
             }
-            if (!enough) { reason = "J, rho, P_e, external J or EB flags have fewer than 2 guard cells"; }
+            if (!enough) {
+                reason = "J, rho, P_e, external J or EB flags have fewer than "
+                    + std::to_string(nwide) + " guard cells";
+            }
         }
 #endif
         m_wide_halo = requested && reason.empty();
@@ -2381,7 +2390,7 @@ void HybridPICModel::BfieldEvolve (
 #if defined(WARPX_DIM_RZ) || defined(WARPX_DIM_RCYLINDER) || defined(WARPX_DIM_RSPHERE)
         reason = "radial geometry";
 #else
-        int const need = (m_wide_halo ? 2 : 1) * (2 * m_hall_filter_npass + 1);
+        int const need = (m_wide_halo ? 2 : 1) * RK4StageReach(true);
         IntVect const ng_need(need);
         if (!UseHallFilter()) { reason = "Hall filter off"; }
         else if (WarpX::grid_type != GridType::Staggered) { reason = "collocated grid"; }
@@ -2597,12 +2606,12 @@ void HybridPICModel::BfieldEvolveRK4 (
     // layer and skip the B exchange. The exchange after stages 2 and 4 is
     // moved after the combination kernels, so that the guard cells of the
     // combined B come from neighboring valid cells.
-    // With local filter inputs, each stage reads B 2 npass + 1 guard layers
-    // beyond those it writes instead of one, so stages 1 and 3 are computed on
-    // that many extra layers.
+    // Each stage reads B RK4StageReach guard layers beyond those it writes
+    // (more than one with local filter inputs or hyper-resistivity), so
+    // stages 1 and 3 are computed on that many extra layers.
     bool const wide = m_wide_halo;
     bool const local = m_local_filter;
-    int const reach = local ? 2 * m_hall_filter_npass + 1 : 1;
+    int const reach = RK4StageReach(local);
     int const ngrow = wide ? reach : 0;
     bool const exchange = !wide;
     auto ExchangeB = [&] () {
@@ -3204,7 +3213,13 @@ void HybridPICModel::FieldPush (
     // Calculate J = curl x B / mu0 - J_ext. With local filter inputs, J is
     // needed as far out as the Hall-term filter reads it, 2 npass guard
     // layers beyond E.
-    int const ngrow_J = local_filter ? ngrow + 2 * m_hall_filter_npass : ngrow;
+    int ngrow_J = local_filter ? ngrow + 2 * m_hall_filter_npass : ngrow;
+    // The Laplacian of J in the hyper-resistive term reads J one layer beyond
+    // E. Without extra layers (ngrow = 0), J is calculated on one guard layer
+    // anyway.
+    if (m_include_hyper_resistivity_term && ngrow > 0) {
+        ngrow_J = std::max(ngrow_J, ngrow + 1);
+    }
     CalculatePlasmaCurrent(Bfield, eb_update_E, ngrow_J);
 
     // Calculate the E-field from Ohm's law

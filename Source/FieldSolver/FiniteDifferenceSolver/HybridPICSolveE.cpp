@@ -1800,17 +1800,15 @@ void FiniteDifferenceSolver::HybridPICSolveECartesian (
 
     // Updating E on `ngrow` guard cells reads the other fields one cell
     // further out (interpolation to and from the nodes, the gradient of P_e,
-    // the vacuum-seam decision). The terms that are not available on guard
-    // cells are excluded.
+    // the vacuum-seam decision, the Laplacian of J in the hyper-resistive
+    // term, for which the caller must calculate J on ngrow + 1 layers). The
+    // terms that are not available on guard cells are excluded.
     if (ngrow > 0) {
         for (int idim = 0; idim < 3; ++idim) {
             WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
                 !EB::enabled() || eb_update_E[idim]->nGrowVect().allGE(amrex::IntVect(ngrow)),
                 "HybridPICSolveECartesian: eb_update_E needs ngrow guard cells.");
         }
-        WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
-            !(include_hyper_resistivity_term && solve_for_Faraday),
-            "HybridPICSolveECartesian: ngrow > 0 is not implemented with hyper-resistivity.");
         WARPX_ALWAYS_ASSERT_WITH_MESSAGE(!hybrid_model->m_has_per_species_eta,
             "HybridPICSolveECartesian: ngrow > 0 is not implemented with per-species resistivity.");
         amrex::IntVect const ng(ngrow);

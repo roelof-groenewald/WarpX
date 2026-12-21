@@ -25,6 +25,7 @@
 
 #include <AMReX_Random.H>
 
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -66,6 +67,23 @@ void HybridPICModel::ReadParameters ()
     pp_hybrid.query("max_substep_attempts", m_max_substep_attempts);
 
     utils::parser::queryWithParser(pp_hybrid, "holmstrom_vacuum_region", m_holmstrom_vacuum_region);
+
+    // Field-aligned filter in the Hall term, E = S[(S J_e) x B / (e S n)], to
+    // slow down grid-scale whistler waves (see HybridPICSolveECartesian).
+    utils::parser::queryWithParser(pp_hybrid, "hall_filter_npass", m_hall_filter_npass);
+    WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
+        m_hall_filter_npass >= 0 && m_hall_filter_npass <= hall_filter_max_npass,
+        "hybrid_pic_model.hall_filter_npass must be between 0 and "
+        + std::to_string(hall_filter_max_npass) + ".");
+    if (UseHallFilter()) {
+#if defined(WARPX_DIM_RZ) || defined(WARPX_DIM_RCYLINDER) || defined(WARPX_DIM_RSPHERE)
+        WARPX_ABORT_WITH_MESSAGE(
+            "hybrid_pic_model.hall_filter_npass is only implemented in Cartesian geometry.");
+#endif
+        utils::parser::getWithParser(pp_hybrid, "hall_filter_bref", m_hall_filter_bref);
+        WARPX_ALWAYS_ASSERT_WITH_MESSAGE(m_hall_filter_bref > 0._rt,
+            "hybrid_pic_model.hall_filter_bref must be positive.");
+    }
 
     // edge | node | cell (see VacuumSeamSwitchMode); an unknown value aborts
     // naming the accepted values.
@@ -378,18 +396,25 @@ void HybridPICModel::AllocateLevelMFs (
             lev, amrex::convert(ba, jz_nodal_flag), dm, ncomps, ngJ, 0.0_rt);
     }
 
-    // the external current density multifab matches the current staggering and
-    // one ghost cell is used since we interpolate the current to a nodal grid
+    // the external current density multifab matches the current staggering.
+    // It is subtracted from the plasma current on ngrow+1 guard layers (ngrow
+    // is 1 in the wide-halo RK4 stages, since we interpolate the current to a
+    // nodal grid), so it gets the guard cells of J. The parser evaluates it on
+    // all its guard cells and reads the EB update flags there, which have
+    // ng_FieldSolver guard cells.
     if (m_has_external_current) {
+        IntVect ngJ_external = ngJ;
+        ngJ_external.min(WarpX::GetInstance().get_ng_fieldsolver());
+        ngJ_external.max(IntVect(1));
         fields.alloc_init(FieldType::hybrid_current_fp_external, Direction{0},
             lev, amrex::convert(ba, jx_nodal_flag),
-            dm, ncomps, IntVect(1), 0.0_rt);
+            dm, ncomps, ngJ_external, 0.0_rt);
         fields.alloc_init(FieldType::hybrid_current_fp_external, Direction{1},
             lev, amrex::convert(ba, jy_nodal_flag),
-            dm, ncomps, IntVect(1), 0.0_rt);
+            dm, ncomps, ngJ_external, 0.0_rt);
         fields.alloc_init(FieldType::hybrid_current_fp_external, Direction{2},
             lev, amrex::convert(ba, jz_nodal_flag),
-            dm, ncomps, IntVect(1), 0.0_rt);
+            dm, ncomps, ngJ_external, 0.0_rt);
     }
 
     if (m_add_external_fields) {
@@ -692,35 +717,43 @@ void HybridPICModel::GetCurrentExternal ()
 
 void HybridPICModel::CalculatePlasmaCurrent (
     ablastr::fields::MultiLevelVectorField const& Bfield,
-    amrex::Vector<std::array< std::unique_ptr<amrex::iMultiFab>,3 > >& eb_update_E) const
+    amrex::Vector<std::array< std::unique_ptr<amrex::iMultiFab>,3 > >& eb_update_E,
+    const int ngrow) const
 {
     auto& warpx = WarpX::GetInstance();
     for (int lev = 0; lev <= warpx.finestLevel(); ++lev)
     {
-        CalculatePlasmaCurrent(Bfield[lev], eb_update_E[lev], lev);
+        CalculatePlasmaCurrent(Bfield[lev], eb_update_E[lev], lev, ngrow);
     }
 }
 
 void HybridPICModel::CalculatePlasmaCurrent (
     ablastr::fields::VectorField const& Bfield,
     std::array< std::unique_ptr<amrex::iMultiFab>,3 >& eb_update_E,
-    const int lev) const
+    const int lev, const int ngrow) const
 {
     ABLASTR_PROFILE("HybridPICModel::CalculatePlasmaCurrent()");
 
     auto& warpx = WarpX::GetInstance();
     ablastr::fields::VectorField current_fp_plasma = warpx.m_fields.get_alldirs(FieldType::hybrid_current_fp_plasma, lev);
-    warpx.get_pointer_fdtd_solver_fp(lev)->CalculateCurrentAmpere(
-        current_fp_plasma, Bfield, eb_update_E, lev
-    );
+    {
+        ABLASTR_PROFILE("HybridPIC::CalculateCurrentAmpere");
+        warpx.get_pointer_fdtd_solver_fp(lev)->CalculateCurrentAmpere(
+            current_fp_plasma, Bfield, eb_update_E, lev, ngrow
+        );
+    }
 
     if (m_has_external_current) {
+        ABLASTR_PROFILE("HybridPIC::SubtractExternalCurrent");
         // Subtract external current from "Ampere" current calculated above. Note
-        // we need to include 1 ghost cell since later we will interpolate the
-        // plasma current to a nodal grid.
+        // we need to include ngrow+1 ghost cells since later we will interpolate
+        // the plasma current to a nodal grid.
         ablastr::fields::VectorField current_fp_external = warpx.m_fields.get_alldirs(FieldType::hybrid_current_fp_external, lev);
         for (int i=0; i<3; i++) {
-            current_fp_plasma[i]->minus(*current_fp_external[i], 0, 1, 1);
+            WARPX_ALWAYS_ASSERT_WITH_MESSAGE(ngrow == 0 ||
+                current_fp_external[i]->nGrowVect().allGE(amrex::IntVect(ngrow + 1)),
+                "CalculatePlasmaCurrent: the external current needs ngrow+1 guard cells.");
+            current_fp_plasma[i]->minus(*current_fp_external[i], 0, 1, ngrow + 1);
         }
     }
 }
@@ -731,14 +764,14 @@ void HybridPICModel::HybridPICSolveE (
     ablastr::fields::MultiLevelVectorField const& Bfield,
     ablastr::fields::MultiLevelScalarField const& rhofield,
     amrex::Vector<std::array< std::unique_ptr<amrex::iMultiFab>,3 > >& eb_update_E,
-    const bool solve_for_Faraday) const
+    const bool solve_for_Faraday, const int ngrow) const
 {
     auto& warpx = WarpX::GetInstance();
     for (int lev = 0; lev <= warpx.finestLevel(); ++lev)
     {
         HybridPICSolveE(
             Efield[lev], Jfield[lev], Bfield[lev], *rhofield[lev],
-            eb_update_E[lev], lev, solve_for_Faraday
+            eb_update_E[lev], lev, solve_for_Faraday, ngrow
         );
     }
     // Allow execution of Python callback after E-field push
@@ -751,13 +784,13 @@ void HybridPICModel::HybridPICSolveE (
     ablastr::fields::VectorField const& Bfield,
     amrex::MultiFab const& rhofield,
     std::array< std::unique_ptr<amrex::iMultiFab>,3 >& eb_update_E,
-    const int lev, const bool solve_for_Faraday) const
+    const int lev, const bool solve_for_Faraday, const int ngrow) const
 {
     ABLASTR_PROFILE("WarpX::HybridPICSolveE()");
 
     HybridPICSolveE(
         Efield, Jfield, Bfield, rhofield, eb_update_E, lev,
-        PatchType::fine, solve_for_Faraday
+        PatchType::fine, solve_for_Faraday, ngrow
     );
     if (lev > 0)
     {
@@ -773,7 +806,7 @@ void HybridPICModel::HybridPICSolveE (
     amrex::MultiFab const& rhofield,
     std::array< std::unique_ptr<amrex::iMultiFab>,3 >& eb_update_E,
     const int lev, PatchType patch_type,
-    const bool solve_for_Faraday) const
+    const bool solve_for_Faraday, const int ngrow) const
 {
     auto& warpx = WarpX::GetInstance();
 
@@ -783,9 +816,10 @@ void HybridPICModel::HybridPICSolveE (
     // Solve E field in regular cells
     warpx.get_pointer_fdtd_solver_fp(lev)->HybridPICSolveE(
         Efield, current_fp_plasma, Jfield, Bfield, rhofield,
-        *electron_pressure_fp, eb_update_E, lev, this, solve_for_Faraday
+        *electron_pressure_fp, eb_update_E, lev, this, solve_for_Faraday, ngrow
     );
     amrex::Real const time = warpx.gett_old(0) + warpx.getdt(0);
+    ABLASTR_PROFILE("HybridPIC::ApplyEfieldBoundary");
     warpx.ApplyEfieldBoundary(lev, patch_type, time);
 }
 
@@ -808,6 +842,11 @@ void HybridPICModel::CalculateElectronPressure(const int lev, bool const floor_d
     ablastr::fields::ScalarField rho_fp = warpx.m_fields.get(FieldType::rho_fp, lev);
 
     // Calculate the electron pressure (and its implied temperature) using rho^{n+1}.
+    // No guard-cell exchange is needed afterwards: P_e and T_e are pointwise
+    // functions of rho, evaluated on all guard cells, and the guard cells of
+    // rho are already consistent with neighboring boxes after the deposition.
+    // The pressure boundary condition only writes guard cells outside the
+    // domain, which an exchange would not fill anyway.
     FillElectronPressureMF(
         *electron_pressure_fp,
         *electron_temperature_fp,
@@ -815,23 +854,6 @@ void HybridPICModel::CalculateElectronPressure(const int lev, bool const floor_d
         floor_density
     );
     warpx.ApplyElectronPressureBoundary(lev, PatchType::fine);
-    ablastr::utils::communication::FillBoundary(
-        *electron_pressure_fp,
-        WarpX::do_single_precision_comms,
-        warpx.Geom(lev).periodicity(),
-        true);
-
-    // The resistive-drag operator gathers T_e at particle positions (for the
-    // per-species resistivity parser), so its ghosts must be exchanged too.
-    // On the energy-equation path this happens where T_e is evolved; here on
-    // the closure path it is only needed (and paid) when the drag is active.
-    if (m_need_fluid_velocities) {
-        amrex::MultiFab & Te = *warpx.m_fields.get(
-            FieldType::hybrid_electron_temperature_fp, lev);
-        ablastr::utils::communication::FillBoundary(
-            Te, WarpX::do_single_precision_comms,
-            warpx.Geom(lev).periodicity(), true);
-    }
 }
 
 void HybridPICModel::CalculateElectronFluidVelocity () const
@@ -2296,20 +2318,139 @@ void HybridPICModel::BfieldEvolve (
     IntVect ng, std::optional<bool> nodal_sync )
 {
     bool use_rkf45 = DoRKF45(step);
+
+    // MEASUREMENT: each RK4 stage reads B RK4StageReach guard layers further
+    // out than it writes, so with twice as many consistent guard layers one
+    // exchange can serve two stages. Enabled with the environment variable
+    // WARPX_HYBRID_WIDE_HALO=1. The guard cells are checked here for the
+    // reach without local filter inputs (1, or 2 with hyper-resistivity), so
+    // that the wide halo stays valid when the local inputs are refused; the
+    // check of the local inputs covers their larger reach.
+    m_wide_halo = false;
+    {
+        auto& warpx = WarpX::GetInstance();
+        char const* env = std::getenv("WARPX_HYBRID_WIDE_HALO");
+        bool const requested = env && std::atoi(env) > 0;
+        std::string reason;
+        int const nwide = 2 * RK4StageReach(false);
+#if defined(WARPX_DIM_RZ) || defined(WARPX_DIM_RCYLINDER) || defined(WARPX_DIM_RSPHERE)
+        reason = "radial geometry";
+#else
+        if (WarpX::grid_type != GridType::Staggered) { reason = "collocated grid"; }
+        else if (m_has_per_species_eta) { reason = "per-species resistivity"; }
+        else if (warpx.DoPML()) { reason = "PML"; }
+        else if (warpx.finestLevel() > 0) { reason = "mesh refinement"; }
+        else if (use_rkf45) { reason = "RKF45"; }
+        else if (ng.min() < nwide) {
+            reason = "E/B have fewer than " + std::to_string(nwide) + " guard cells";
+        }
+        else {
+            IntVect const need(nwide);
+            bool enough = rhofield[lev]->nGrowVect().allGE(need) &&
+                warpx.m_fields.get(FieldType::hybrid_electron_pressure_fp, lev)->nGrowVect().allGE(need);
+            for (int d = 0; d < 3; ++d) {
+                enough = enough && Jfield[lev][d]->nGrowVect().allGE(need) &&
+                    warpx.m_fields.get(FieldType::hybrid_current_fp_plasma,
+                        ablastr::fields::Direction{d}, lev)->nGrowVect().allGE(need);
+                if (EB::enabled()) {
+                    enough = enough && eb_update_E[lev][d]->nGrowVect().allGE(need);
+                }
+                if (m_has_external_current) {
+                    enough = enough && warpx.m_fields.get(FieldType::hybrid_current_fp_external,
+                        ablastr::fields::Direction{d}, lev)->nGrowVect().allGE(need);
+                }
+            }
+            if (!enough) {
+                reason = "J, rho, P_e, external J or EB flags have fewer than "
+                    + std::to_string(nwide) + " guard cells";
+            }
+        }
+#endif
+        m_wide_halo = requested && reason.empty();
+        static bool reported = false;
+        if (requested && !reported) {
+            amrex::Print() << "Hybrid-PIC wide-halo RK4: "
+                           << (m_wide_halo ? std::string("ON") : "OFF (" + reason + ")") << "\n";
+            reported = true;
+        }
+    }
+
+    // MEASUREMENT: compute the inputs of the Hall-term filter in the RK4
+    // stages on the guard cells of each box, from B, J_i and rho, instead of
+    // exchanging them. Each stage then reads B 2 npass + 1 guard layers beyond
+    // those it writes, which the B exchange must cover (twice that with the
+    // wide halo). Enabled with the environment variable
+    // WARPX_HYBRID_LOCAL_FILTER=1, which also allocates the guard cells.
+    m_local_filter = false;
+    {
+        auto& warpx = WarpX::GetInstance();
+        char const* env = std::getenv("WARPX_HYBRID_LOCAL_FILTER");
+        bool const requested = env && std::atoi(env) > 0;
+        std::string reason;
+#if defined(WARPX_DIM_RZ) || defined(WARPX_DIM_RCYLINDER) || defined(WARPX_DIM_RSPHERE)
+        reason = "radial geometry";
+#else
+        int const need = (m_wide_halo ? 2 : 1) * RK4StageReach(true);
+        IntVect const ng_need(need);
+        if (!UseHallFilter()) { reason = "Hall filter off"; }
+        else if (WarpX::grid_type != GridType::Staggered) { reason = "collocated grid"; }
+        else if (warpx.finestLevel() > 0) { reason = "mesh refinement"; }
+        else if (use_rkf45) { reason = "RKF45"; }
+        else if (!ng.allGE(ng_need)) {
+            reason = "B is exchanged on fewer than " + std::to_string(need) + " guard cells";
+        }
+        else {
+            bool enough = rhofield[lev]->nGrowVect().allGE(ng_need) &&
+                warpx.m_fields.get(FieldType::hybrid_electron_pressure_fp, lev)->nGrowVect().allGE(ng_need);
+            for (int d = 0; d < 3; ++d) {
+                enough = enough && Bfield[lev][d]->nGrowVect().allGE(ng_need) &&
+                    Efield[lev][d]->nGrowVect().allGE(ng_need) &&
+                    Jfield[lev][d]->nGrowVect().allGE(ng_need) &&
+                    warpx.m_fields.get(FieldType::hybrid_current_fp_plasma,
+                        ablastr::fields::Direction{d}, lev)->nGrowVect().allGE(ng_need);
+                if (EB::enabled()) {
+                    enough = enough && eb_update_E[lev][d]->nGrowVect().allGE(ng_need);
+                }
+                if (m_has_external_current) {
+                    enough = enough && warpx.m_fields.get(FieldType::hybrid_current_fp_external,
+                        ablastr::fields::Direction{d}, lev)->nGrowVect().allGE(ng_need);
+                }
+                if (m_add_external_fields) {
+                    enough = enough && warpx.m_fields.get(FieldType::hybrid_B_fp_external,
+                        ablastr::fields::Direction{d}, lev)->nGrowVect().allGE(ng_need);
+                }
+            }
+            if (!enough) {
+                reason = "a field has fewer than " + std::to_string(need) + " guard cells";
+            }
+        }
+#endif
+        m_local_filter = requested && reason.empty();
+        static bool reported = false;
+        if (requested && !reported) {
+            amrex::Print() << "Hybrid-PIC local Hall-filter inputs: "
+                           << (m_local_filter ? std::string("ON") : "OFF (" + reason + ")") << "\n";
+            reported = true;
+        }
+    }
+
     // Make copies of the current B-field multifabs (at t = n) since the
     // starting B-field is needed for the integration logic.
     // We also store the initial B-field from the start of this integration step
     // (i.e., a static copy) in case we need to fully reset the Bfield (needed
     // for RK4).
+    // All field components are carried (2*n_rz_azimuthal_modes-1 in RZ): the
+    // running copy is in components [0, nc) and the static copy in [nc, 2*nc).
+    int const nc = Bfield[lev][0]->nComp();
     std::array< MultiFab, 3 > B_old;
     for (int ii = 0; ii < 3; ii++)
     {
         B_old[ii] = MultiFab(
-            Bfield[lev][ii]->boxArray(), Bfield[lev][ii]->DistributionMap(), 2, ng
+            Bfield[lev][ii]->boxArray(), Bfield[lev][ii]->DistributionMap(), 2*nc, ng
         );
-        MultiFab::Copy(B_old[ii], *Bfield[lev][ii], 0, 0, 1, ng);
-        // the values at index 1 will be kept static through the integration steps
-        MultiFab::Copy(B_old[ii], *Bfield[lev][ii], 0, 1, 1, ng);
+        MultiFab::Copy(B_old[ii], *Bfield[lev][ii], 0, 0, nc, ng);
+        // the values at components [nc, 2*nc) will be kept static through the integration steps
+        MultiFab::Copy(B_old[ii], *Bfield[lev][ii], 0, nc, nc, ng);
     }
 
     amrex::Real dt_sub = dt_half / (m_substeps / 2._rt);
@@ -2323,8 +2464,11 @@ void HybridPICModel::BfieldEvolve (
     // adaptive timestepping.
     while (t < dt_half)
     {
-        // Adjust size of the last substep, so as to land exactly at t+dt_half.
-        if (t + dt_sub > dt_half) { dt_sub = dt_half - t; }
+        // Decide up front whether this is the last substep, and if so size it
+        // to land exactly at dt_half. The small tolerance prevents rounding in
+        // the accumulated t from triggering an extra, vanishingly short substep.
+        const bool last_substep = (t + dt_sub >= dt_half * (1._rt - 1.e-6_rt));
+        if (last_substep) { dt_sub = dt_half - t; }
         bool step_succeeded = true;
         amrex::Real step_change_factor = 1.0_rt;
 
@@ -2361,7 +2505,7 @@ void HybridPICModel::BfieldEvolve (
                 n_accepted = 0;
                 // reset B_old to original one
                 for (int ii = 0; ii < 3; ii++) {
-                    MultiFab::Copy(B_old[ii], B_old[ii], 1, 0, 1, ng);
+                    MultiFab::Copy(B_old[ii], B_old[ii], nc, 0, nc, ng);
                 }
                 use_rkf45 = true;
             }
@@ -2369,17 +2513,18 @@ void HybridPICModel::BfieldEvolve (
 
         if (step_succeeded) {
             // update time tracker and accepted steps number
-            t += dt_sub;
+            // set t exactly on the last substep (t + (dt_half - t) can miss by an ulp)
+            t = last_substep ? dt_half : t + dt_sub;
             ++n_accepted;
             // update B_old to the current Bfield
             for (int ii = 0; ii < 3; ii++) {
-                MultiFab::Copy(B_old[ii], *Bfield[lev][ii], 0, 0, 1, ng);
+                MultiFab::Copy(B_old[ii], *Bfield[lev][ii], 0, 0, nc, ng);
             }
             dt_sub *= std::min(m_substep_max_growth, step_change_factor);
         } else {
             // reset Bfield to B_old before trying the integration again
             for (int ii = 0; ii < 3; ii++) {
-                MultiFab::Copy(*Bfield[lev][ii], B_old[ii], 0, 0, 1, ng);
+                MultiFab::Copy(*Bfield[lev][ii], B_old[ii], 0, 0, nc, ng);
             }
             dt_sub *= std::max(0.1_rt, step_change_factor);
         }
@@ -2445,37 +2590,59 @@ void HybridPICModel::BfieldEvolveRK4 (
     IntVect ng, std::optional<bool> nodal_sync )
 {
     // Create multifabs for each direction to store the Runge-Kutta intermediate terms.
-    // Each multifab has 2 components for the different terms that need to be stored.
+    // Each multifab has 2 terms per field component (nc components in total:
+    // 2*n_rz_azimuthal_modes-1 in RZ, 1 otherwise), stored as [0, nc) and [nc, 2*nc).
+    int const nc = Bfield[lev][0]->nComp();
     std::array< MultiFab, 3 > K;
     for (int ii = 0; ii < 3; ii++)
     {
         K[ii] = MultiFab(
-            Bfield[lev][ii]->boxArray(), Bfield[lev][ii]->DistributionMap(), 2,
+            Bfield[lev][ii]->boxArray(), Bfield[lev][ii]->DistributionMap(), 2*nc,
             Bfield[lev][ii]->nGrowVect()
         );
     }
+
+    // With the wide halo, stages 1 and 3 are computed on one extra guard
+    // layer and skip the B exchange. The exchange after stages 2 and 4 is
+    // moved after the combination kernels, so that the guard cells of the
+    // combined B come from neighboring valid cells.
+    // Each stage reads B RK4StageReach guard layers beyond those it writes
+    // (more than one with local filter inputs or hyper-resistivity), so
+    // stages 1 and 3 are computed on that many extra layers.
+    bool const wide = m_wide_halo;
+    bool const local = m_local_filter;
+    int const reach = RK4StageReach(local);
+    int const ngrow = wide ? reach : 0;
+    bool const exchange = !wide;
+    auto ExchangeB = [&] () {
+        BL_PROFILE("HybridPIC::RK4_wide_halo_FillBoundaryB");
+        auto& warpx = WarpX::GetInstance();
+        warpx.FillBoundaryB(ng, nodal_sync);
+        warpx.ApplyBfieldBoundary(lev, PatchType::fine, subcycling_half,
+            warpx.gett_old(0) + dt);
+    };
 
     // The Runge-Kutta scheme begins here.
     // Step 1:
     FieldPush(
         Bfield, Efield, Jfield, rhofield, eb_update_E,
-        0.5_rt*dt, subcycling_half, ng, nodal_sync
+        0.5_rt*dt, subcycling_half, ng, nodal_sync, ngrow, exchange, local
     );
 
     // The Bfield is now given by:
     // B_new = B_old + 0.5 * dt * [-curl x E(B_old)] = B_old + 0.5 * dt * K0.
     for (int ii = 0; ii < 3; ii++)
     {
-        // Extract 0.5 * dt * K0 for each direction into index 0 of K.
+        // Extract 0.5 * dt * K0 for each direction into components [0, nc) of K.
         MultiFab::LinComb(
-            K[ii], 1._rt, *Bfield[lev][ii], 0, -1._rt, B_old[ii], 0, 0, 1, ng
+            K[ii], 1._rt, *Bfield[lev][ii], 0, -1._rt, B_old[ii], 0, 0, nc, ng
         );
     }
 
     // Step 2:
     FieldPush(
         Bfield, Efield, Jfield, rhofield, eb_update_E,
-        0.5_rt*dt, subcycling_half, ng, nodal_sync
+        0.5_rt*dt, subcycling_half, ng, nodal_sync, 0, exchange, local
     );
 
     // The Bfield is now given by:
@@ -2510,28 +2677,44 @@ void HybridPICModel::BfieldEvolveRK4 (
         amrex::ParallelFor(tjx, tjy, tjz,
             // x calculation
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                Bx(i, j, k) -= Kx(i, j, k, 0);
-                Kx(i, j, k, 1) = Bx(i, j, k) - Bx_old(i, j, k);
+                for (int c = 0; c < nc; ++c) {
+                    Bx(i, j, k, c) -= Kx(i, j, k, 0*nc + c);
+                    Kx(i, j, k, 1*nc + c) = Bx(i, j, k, c) - Bx_old(i, j, k, c);
+                }
             },
 
             // y calculation
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                By(i, j, k) -= Ky(i, j, k, 0);
-                Ky(i, j, k, 1) = By(i, j, k) - By_old(i, j, k);
+                for (int c = 0; c < nc; ++c) {
+                    By(i, j, k, c) -= Ky(i, j, k, 0*nc + c);
+                    Ky(i, j, k, 1*nc + c) = By(i, j, k, c) - By_old(i, j, k, c);
+                }
             },
 
             // z calculation
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                Bz(i, j, k) -= Kz(i, j, k, 0);
-                Kz(i, j, k, 1) = Bz(i, j, k) - Bz_old(i, j, k);
+                for (int c = 0; c < nc; ++c) {
+                    Bz(i, j, k, c) -= Kz(i, j, k, 0*nc + c);
+                    Kz(i, j, k, 1*nc + c) = Bz(i, j, k, c) - Bz_old(i, j, k, c);
+                }
             }
         );
+    }
+
+    if (wide) {
+        ExchangeB();
+        // Recompute 0.5 * dt * K1 with the exchanged guard cells of B.
+        for (int ii = 0; ii < 3; ii++) {
+            MultiFab::LinComb(
+                K[ii], 1._rt, *Bfield[lev][ii], 0, -1._rt, B_old[ii], 0, 1, 1, ng
+            );
+        }
     }
 
     // Step 3:
     FieldPush(
         Bfield, Efield, Jfield, rhofield, eb_update_E,
-        dt, subcycling_half, ng, nodal_sync
+        dt, subcycling_half, ng, nodal_sync, ngrow, exchange, local
     );
 
     // The Bfield is now given by:
@@ -2541,13 +2724,13 @@ void HybridPICModel::BfieldEvolveRK4 (
     {
         // Subtract 0.5 * dt * K1 from the Bfield for each direction to get
         // B_new = B_old + dt * K2.
-        MultiFab::Subtract(*Bfield[lev][ii], K[ii], 1, 0, 1, ng);
+        MultiFab::Subtract(*Bfield[lev][ii], K[ii], nc, 0, nc, ng);
     }
 
     // Step 4:
     FieldPush(
         Bfield, Efield, Jfield, rhofield, eb_update_E,
-        0.5_rt*dt, subcycling_half, ng, nodal_sync
+        0.5_rt*dt, subcycling_half, ng, nodal_sync, 0, exchange, local
     );
 
     // The Bfield is now given by:
@@ -2586,23 +2769,30 @@ void HybridPICModel::BfieldEvolveRK4 (
         amrex::ParallelFor(tjx, tjy, tjz,
             // Bx calculation
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                Kx(i, j, k, 0) += Bx(i, j, k) - Bx_old(i, j, k) + 2.0_rt * Kx(i, j, k, 1);
-                Bx(i, j, k) = Bx_old(i, j, k) + Kx(i, j, k, 0) / 3.0_rt;
+                for (int c = 0; c < nc; ++c) {
+                    Kx(i, j, k, 0*nc + c) += Bx(i, j, k, c) - Bx_old(i, j, k, c) + 2.0_rt * Kx(i, j, k, 1*nc + c);
+                    Bx(i, j, k, c) = Bx_old(i, j, k, c) + Kx(i, j, k, 0*nc + c) / 3.0_rt;
+                }
             },
 
             // By calculation
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                Ky(i, j, k, 0) += By(i, j, k) - By_old(i, j, k) + 2.0_rt * Ky(i, j, k, 1);
-                By(i, j, k) = By_old(i, j, k) + Ky(i, j, k, 0) / 3.0_rt;
+                for (int c = 0; c < nc; ++c) {
+                    Ky(i, j, k, 0*nc + c) += By(i, j, k, c) - By_old(i, j, k, c) + 2.0_rt * Ky(i, j, k, 1*nc + c);
+                    By(i, j, k, c) = By_old(i, j, k, c) + Ky(i, j, k, 0*nc + c) / 3.0_rt;
+                }
             },
 
             // Bz calculation
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                Kz(i, j, k, 0) += Bz(i, j, k) - Bz_old(i, j, k) + 2.0_rt * Kz(i, j, k, 1);
-                Bz(i, j, k) = Bz_old(i, j, k) + Kz(i, j, k, 0) / 3.0_rt;
+                for (int c = 0; c < nc; ++c) {
+                    Kz(i, j, k, 0*nc + c) += Bz(i, j, k, c) - Bz_old(i, j, k, c) + 2.0_rt * Kz(i, j, k, 1*nc + c);
+                    Bz(i, j, k, c) = Bz_old(i, j, k, c) + Kz(i, j, k, 0*nc + c) / 3.0_rt;
+                }
             }
         );
     }
+    if (wide) { ExchangeB(); }
 }
 
 amrex::Real HybridPICModel::BfieldEvolveRKF45 (
@@ -2633,16 +2823,19 @@ amrex::Real HybridPICModel::BfieldEvolveRKF45 (
     // K: 5 components per field direction stored as:
     //   comp 0 = h*k1, comp 1 = h*k2 (overwritten with h*k6 after stage 6),
     //   comp 2 = h*k3, comp 3 = h*k4, comp 4 = h*k5
+    // Each stage holds all nc field components: stage s, component c is
+    // stored at s*nc + c.
+    int const nc = Bfield[lev][0]->nComp();
     std::array<MultiFab, 3> K;
     std::array<MultiFab, 3> err_scratch;
     for (int ii = 0; ii < 3; ii++)
     {
         K[ii] = MultiFab(
-            Bfield[lev][ii]->boxArray(), Bfield[lev][ii]->DistributionMap(), 5,
+            Bfield[lev][ii]->boxArray(), Bfield[lev][ii]->DistributionMap(), 5*nc,
             Bfield[lev][ii]->nGrowVect()
         );
         err_scratch[ii] = MultiFab(
-            Bfield[lev][ii]->boxArray(), Bfield[lev][ii]->DistributionMap(), 1,
+            Bfield[lev][ii]->boxArray(), Bfield[lev][ii]->DistributionMap(), nc,
             amrex::IntVect(0)
         );
     }
@@ -2668,19 +2861,25 @@ amrex::Real HybridPICModel::BfieldEvolveRKF45 (
         Box const& tjz = mfi.tilebox(Bfield[lev][2]->ixType().toIntVect(), ng);
         amrex::ParallelFor(tjx, tjy, tjz,
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                amrex::Real const k1 = Bx(i, j, k) - Bx_old(i, j, k);
-                Kx(i, j, k, 0) = k1;
-                Bx(i, j, k) = Bx_old(i, j, k) + a21*k1;
+                for (int c = 0; c < nc; ++c) {
+                    amrex::Real const k1 = Bx(i, j, k, c) - Bx_old(i, j, k, c);
+                    Kx(i, j, k, 0*nc + c) = k1;
+                    Bx(i, j, k, c) = Bx_old(i, j, k, c) + a21*k1;
+                }
             },
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                amrex::Real const k1 = By(i, j, k) - By_old(i, j, k);
-                Ky(i, j, k, 0) = k1;
-                By(i, j, k) = By_old(i, j, k) + a21*k1;
+                for (int c = 0; c < nc; ++c) {
+                    amrex::Real const k1 = By(i, j, k, c) - By_old(i, j, k, c);
+                    Ky(i, j, k, 0*nc + c) = k1;
+                    By(i, j, k, c) = By_old(i, j, k, c) + a21*k1;
+                }
             },
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                amrex::Real const k1 = Bz(i, j, k) - Bz_old(i, j, k);
-                Kz(i, j, k, 0) = k1;
-                Bz(i, j, k) = Bz_old(i, j, k) + a21*k1;
+                for (int c = 0; c < nc; ++c) {
+                    amrex::Real const k1 = Bz(i, j, k, c) - Bz_old(i, j, k, c);
+                    Kz(i, j, k, 0*nc + c) = k1;
+                    Bz(i, j, k, c) = Bz_old(i, j, k, c) + a21*k1;
+                }
             }
         );
     }
@@ -2707,22 +2906,28 @@ amrex::Real HybridPICModel::BfieldEvolveRKF45 (
         Box const& tjz = mfi.tilebox(Bfield[lev][2]->ixType().toIntVect(), ng);
         amrex::ParallelFor(tjx, tjy, tjz,
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                amrex::Real const k1 = Kx(i, j, k, 0);
-                amrex::Real const k2 = Bx(i, j, k) - Bx_old(i, j, k) - a21*k1;
-                Kx(i, j, k, 1) = k2;
-                Bx(i, j, k) = Bx_old(i, j, k) + a31*k1 + a32*k2;
+                for (int c = 0; c < nc; ++c) {
+                    amrex::Real const k1 = Kx(i, j, k, 0*nc + c);
+                    amrex::Real const k2 = Bx(i, j, k, c) - Bx_old(i, j, k, c) - a21*k1;
+                    Kx(i, j, k, 1*nc + c) = k2;
+                    Bx(i, j, k, c) = Bx_old(i, j, k, c) + a31*k1 + a32*k2;
+                }
             },
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                amrex::Real const k1 = Ky(i, j, k, 0);
-                amrex::Real const k2 = By(i, j, k) - By_old(i, j, k) - a21*k1;
-                Ky(i, j, k, 1) = k2;
-                By(i, j, k) = By_old(i, j, k) + a31*k1 + a32*k2;
+                for (int c = 0; c < nc; ++c) {
+                    amrex::Real const k1 = Ky(i, j, k, 0*nc + c);
+                    amrex::Real const k2 = By(i, j, k, c) - By_old(i, j, k, c) - a21*k1;
+                    Ky(i, j, k, 1*nc + c) = k2;
+                    By(i, j, k, c) = By_old(i, j, k, c) + a31*k1 + a32*k2;
+                }
             },
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                amrex::Real const k1 = Kz(i, j, k, 0);
-                amrex::Real const k2 = Bz(i, j, k) - Bz_old(i, j, k) - a21*k1;
-                Kz(i, j, k, 1) = k2;
-                Bz(i, j, k) = Bz_old(i, j, k) + a31*k1 + a32*k2;
+                for (int c = 0; c < nc; ++c) {
+                    amrex::Real const k1 = Kz(i, j, k, 0*nc + c);
+                    amrex::Real const k2 = Bz(i, j, k, c) - Bz_old(i, j, k, c) - a21*k1;
+                    Kz(i, j, k, 1*nc + c) = k2;
+                    Bz(i, j, k, c) = Bz_old(i, j, k, c) + a31*k1 + a32*k2;
+                }
             }
         );
     }
@@ -2748,25 +2953,31 @@ amrex::Real HybridPICModel::BfieldEvolveRKF45 (
         Box const& tjz = mfi.tilebox(Bfield[lev][2]->ixType().toIntVect(), ng);
         amrex::ParallelFor(tjx, tjy, tjz,
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                amrex::Real const k1 = Kx(i, j, k, 0);
-                amrex::Real const k2 = Kx(i, j, k, 1);
-                amrex::Real const k3 = Bx(i, j, k) - Bx_old(i, j, k) - a31*k1 - a32*k2;
-                Kx(i, j, k, 2) = k3;
-                Bx(i, j, k) = Bx_old(i, j, k) + a41*k1 + a42*k2 + a43*k3;
+                for (int c = 0; c < nc; ++c) {
+                    amrex::Real const k1 = Kx(i, j, k, 0*nc + c);
+                    amrex::Real const k2 = Kx(i, j, k, 1*nc + c);
+                    amrex::Real const k3 = Bx(i, j, k, c) - Bx_old(i, j, k, c) - a31*k1 - a32*k2;
+                    Kx(i, j, k, 2*nc + c) = k3;
+                    Bx(i, j, k, c) = Bx_old(i, j, k, c) + a41*k1 + a42*k2 + a43*k3;
+                }
             },
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                amrex::Real const k1 = Ky(i, j, k, 0);
-                amrex::Real const k2 = Ky(i, j, k, 1);
-                amrex::Real const k3 = By(i, j, k) - By_old(i, j, k) - a31*k1 - a32*k2;
-                Ky(i, j, k, 2) = k3;
-                By(i, j, k) = By_old(i, j, k) + a41*k1 + a42*k2 + a43*k3;
+                for (int c = 0; c < nc; ++c) {
+                    amrex::Real const k1 = Ky(i, j, k, 0*nc + c);
+                    amrex::Real const k2 = Ky(i, j, k, 1*nc + c);
+                    amrex::Real const k3 = By(i, j, k, c) - By_old(i, j, k, c) - a31*k1 - a32*k2;
+                    Ky(i, j, k, 2*nc + c) = k3;
+                    By(i, j, k, c) = By_old(i, j, k, c) + a41*k1 + a42*k2 + a43*k3;
+                }
             },
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                amrex::Real const k1 = Kz(i, j, k, 0);
-                amrex::Real const k2 = Kz(i, j, k, 1);
-                amrex::Real const k3 = Bz(i, j, k) - Bz_old(i, j, k) - a31*k1 - a32*k2;
-                Kz(i, j, k, 2) = k3;
-                Bz(i, j, k) = Bz_old(i, j, k) + a41*k1 + a42*k2 + a43*k3;
+                for (int c = 0; c < nc; ++c) {
+                    amrex::Real const k1 = Kz(i, j, k, 0*nc + c);
+                    amrex::Real const k2 = Kz(i, j, k, 1*nc + c);
+                    amrex::Real const k3 = Bz(i, j, k, c) - Bz_old(i, j, k, c) - a31*k1 - a32*k2;
+                    Kz(i, j, k, 2*nc + c) = k3;
+                    Bz(i, j, k, c) = Bz_old(i, j, k, c) + a41*k1 + a42*k2 + a43*k3;
+                }
             }
         );
     }
@@ -2792,31 +3003,37 @@ amrex::Real HybridPICModel::BfieldEvolveRKF45 (
         Box const& tjz = mfi.tilebox(Bfield[lev][2]->ixType().toIntVect(), ng);
         amrex::ParallelFor(tjx, tjy, tjz,
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                amrex::Real const k1 = Kx(i, j, k, 0);
-                amrex::Real const k2 = Kx(i, j, k, 1);
-                amrex::Real const k3 = Kx(i, j, k, 2);
-                amrex::Real const k4 = Bx(i, j, k) - Bx_old(i, j, k)
-                                        - a41*k1 - a42*k2 - a43*k3;
-                Kx(i, j, k, 3) = k4;
-                Bx(i, j, k) = Bx_old(i, j, k) + a51*k1 + a52*k2 + a53*k3 + a54*k4;
+                for (int c = 0; c < nc; ++c) {
+                    amrex::Real const k1 = Kx(i, j, k, 0*nc + c);
+                    amrex::Real const k2 = Kx(i, j, k, 1*nc + c);
+                    amrex::Real const k3 = Kx(i, j, k, 2*nc + c);
+                    amrex::Real const k4 = Bx(i, j, k, c) - Bx_old(i, j, k, c)
+                                            - a41*k1 - a42*k2 - a43*k3;
+                    Kx(i, j, k, 3*nc + c) = k4;
+                    Bx(i, j, k, c) = Bx_old(i, j, k, c) + a51*k1 + a52*k2 + a53*k3 + a54*k4;
+                }
             },
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                amrex::Real const k1 = Ky(i, j, k, 0);
-                amrex::Real const k2 = Ky(i, j, k, 1);
-                amrex::Real const k3 = Ky(i, j, k, 2);
-                amrex::Real const k4 = By(i, j, k) - By_old(i, j, k)
-                                        - a41*k1 - a42*k2 - a43*k3;
-                Ky(i, j, k, 3) = k4;
-                By(i, j, k) = By_old(i, j, k) + a51*k1 + a52*k2 + a53*k3 + a54*k4;
+                for (int c = 0; c < nc; ++c) {
+                    amrex::Real const k1 = Ky(i, j, k, 0*nc + c);
+                    amrex::Real const k2 = Ky(i, j, k, 1*nc + c);
+                    amrex::Real const k3 = Ky(i, j, k, 2*nc + c);
+                    amrex::Real const k4 = By(i, j, k, c) - By_old(i, j, k, c)
+                                            - a41*k1 - a42*k2 - a43*k3;
+                    Ky(i, j, k, 3*nc + c) = k4;
+                    By(i, j, k, c) = By_old(i, j, k, c) + a51*k1 + a52*k2 + a53*k3 + a54*k4;
+                }
             },
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                amrex::Real const k1 = Kz(i, j, k, 0);
-                amrex::Real const k2 = Kz(i, j, k, 1);
-                amrex::Real const k3 = Kz(i, j, k, 2);
-                amrex::Real const k4 = Bz(i, j, k) - Bz_old(i, j, k)
-                                        - a41*k1 - a42*k2 - a43*k3;
-                Kz(i, j, k, 3) = k4;
-                Bz(i, j, k) = Bz_old(i, j, k) + a51*k1 + a52*k2 + a53*k3 + a54*k4;
+                for (int c = 0; c < nc; ++c) {
+                    amrex::Real const k1 = Kz(i, j, k, 0*nc + c);
+                    amrex::Real const k2 = Kz(i, j, k, 1*nc + c);
+                    amrex::Real const k3 = Kz(i, j, k, 2*nc + c);
+                    amrex::Real const k4 = Bz(i, j, k, c) - Bz_old(i, j, k, c)
+                                            - a41*k1 - a42*k2 - a43*k3;
+                    Kz(i, j, k, 3*nc + c) = k4;
+                    Bz(i, j, k, c) = Bz_old(i, j, k, c) + a51*k1 + a52*k2 + a53*k3 + a54*k4;
+                }
             }
         );
     }
@@ -2842,37 +3059,43 @@ amrex::Real HybridPICModel::BfieldEvolveRKF45 (
         Box const& tjz = mfi.tilebox(Bfield[lev][2]->ixType().toIntVect(), ng);
         amrex::ParallelFor(tjx, tjy, tjz,
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                amrex::Real const k1 = Kx(i, j, k, 0);
-                amrex::Real const k2 = Kx(i, j, k, 1);
-                amrex::Real const k3 = Kx(i, j, k, 2);
-                amrex::Real const k4 = Kx(i, j, k, 3);
-                amrex::Real const k5 = Bx(i, j, k) - Bx_old(i, j, k)
-                                        - a51*k1 - a52*k2 - a53*k3 - a54*k4;
-                Kx(i, j, k, 4) = k5;
-                Bx(i, j, k) = Bx_old(i, j, k)
-                            + a61*k1 + a62*k2 + a63*k3 + a64*k4 + a65*k5;
+                for (int c = 0; c < nc; ++c) {
+                    amrex::Real const k1 = Kx(i, j, k, 0*nc + c);
+                    amrex::Real const k2 = Kx(i, j, k, 1*nc + c);
+                    amrex::Real const k3 = Kx(i, j, k, 2*nc + c);
+                    amrex::Real const k4 = Kx(i, j, k, 3*nc + c);
+                    amrex::Real const k5 = Bx(i, j, k, c) - Bx_old(i, j, k, c)
+                                            - a51*k1 - a52*k2 - a53*k3 - a54*k4;
+                    Kx(i, j, k, 4*nc + c) = k5;
+                    Bx(i, j, k, c) = Bx_old(i, j, k, c)
+                                + a61*k1 + a62*k2 + a63*k3 + a64*k4 + a65*k5;
+                }
             },
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                amrex::Real const k1 = Ky(i, j, k, 0);
-                amrex::Real const k2 = Ky(i, j, k, 1);
-                amrex::Real const k3 = Ky(i, j, k, 2);
-                amrex::Real const k4 = Ky(i, j, k, 3);
-                amrex::Real const k5 = By(i, j, k) - By_old(i, j, k)
-                                        - a51*k1 - a52*k2 - a53*k3 - a54*k4;
-                Ky(i, j, k, 4) = k5;
-                By(i, j, k) = By_old(i, j, k)
-                            + a61*k1 + a62*k2 + a63*k3 + a64*k4 + a65*k5;
+                for (int c = 0; c < nc; ++c) {
+                    amrex::Real const k1 = Ky(i, j, k, 0*nc + c);
+                    amrex::Real const k2 = Ky(i, j, k, 1*nc + c);
+                    amrex::Real const k3 = Ky(i, j, k, 2*nc + c);
+                    amrex::Real const k4 = Ky(i, j, k, 3*nc + c);
+                    amrex::Real const k5 = By(i, j, k, c) - By_old(i, j, k, c)
+                                            - a51*k1 - a52*k2 - a53*k3 - a54*k4;
+                    Ky(i, j, k, 4*nc + c) = k5;
+                    By(i, j, k, c) = By_old(i, j, k, c)
+                                + a61*k1 + a62*k2 + a63*k3 + a64*k4 + a65*k5;
+                }
             },
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                amrex::Real const k1 = Kz(i, j, k, 0);
-                amrex::Real const k2 = Kz(i, j, k, 1);
-                amrex::Real const k3 = Kz(i, j, k, 2);
-                amrex::Real const k4 = Kz(i, j, k, 3);
-                amrex::Real const k5 = Bz(i, j, k) - Bz_old(i, j, k)
-                                        - a51*k1 - a52*k2 - a53*k3 - a54*k4;
-                Kz(i, j, k, 4) = k5;
-                Bz(i, j, k) = Bz_old(i, j, k)
-                            + a61*k1 + a62*k2 + a63*k3 + a64*k4 + a65*k5;
+                for (int c = 0; c < nc; ++c) {
+                    amrex::Real const k1 = Kz(i, j, k, 0*nc + c);
+                    amrex::Real const k2 = Kz(i, j, k, 1*nc + c);
+                    amrex::Real const k3 = Kz(i, j, k, 2*nc + c);
+                    amrex::Real const k4 = Kz(i, j, k, 3*nc + c);
+                    amrex::Real const k5 = Bz(i, j, k, c) - Bz_old(i, j, k, c)
+                                            - a51*k1 - a52*k2 - a53*k3 - a54*k4;
+                    Kz(i, j, k, 4*nc + c) = k5;
+                    Bz(i, j, k, c) = Bz_old(i, j, k, c)
+                                + a61*k1 + a62*k2 + a63*k3 + a64*k4 + a65*k5;
+                }
             }
         );
     }
@@ -2908,45 +3131,51 @@ amrex::Real HybridPICModel::BfieldEvolveRKF45 (
         Box const& tjz_ng = mfi.tilebox(Bfield[lev][2]->ixType().toIntVect(), ng);
         amrex::ParallelFor(tjx_ng, tjy_ng, tjz_ng,
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                amrex::Real const k1 = Kx(i, j, k, 0);
-                amrex::Real const k2 = Kx(i, j, k, 1);
-                amrex::Real const k3 = Kx(i, j, k, 2);
-                amrex::Real const k4 = Kx(i, j, k, 3);
-                amrex::Real const k5 = Kx(i, j, k, 4);
-                amrex::Real const k6 = Bx(i, j, k) - Bx_old(i, j, k)
-                                        - a61*k1 - a62*k2 - a63*k3 - a64*k4 - a65*k5;
-                Kx(i, j, k, 1) = k6;
-                Bx(i, j, k) = Bx_old(i, j, k) + b1*k1 + b3*k3 + b4*k4 + b5*k5;
-                if (tjx.contains(amrex::IntVect(AMREX_D_DECL(i, j, k)))) {
-                    error_x(i, j, k) = e1*k1 + e3*k3 + e4*k4 + e5*k5 + e6*k6;
+                for (int c = 0; c < nc; ++c) {
+                    amrex::Real const k1 = Kx(i, j, k, 0*nc + c);
+                    amrex::Real const k2 = Kx(i, j, k, 1*nc + c);
+                    amrex::Real const k3 = Kx(i, j, k, 2*nc + c);
+                    amrex::Real const k4 = Kx(i, j, k, 3*nc + c);
+                    amrex::Real const k5 = Kx(i, j, k, 4*nc + c);
+                    amrex::Real const k6 = Bx(i, j, k, c) - Bx_old(i, j, k, c)
+                                            - a61*k1 - a62*k2 - a63*k3 - a64*k4 - a65*k5;
+                    Kx(i, j, k, 1*nc + c) = k6;
+                    Bx(i, j, k, c) = Bx_old(i, j, k, c) + b1*k1 + b3*k3 + b4*k4 + b5*k5;
+                    if (tjx.contains(amrex::IntVect(AMREX_D_DECL(i, j, k)))) {
+                        error_x(i, j, k, c) = e1*k1 + e3*k3 + e4*k4 + e5*k5 + e6*k6;
+                    }
                 }
             },
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                amrex::Real const k1 = Ky(i, j, k, 0);
-                amrex::Real const k2 = Ky(i, j, k, 1);
-                amrex::Real const k3 = Ky(i, j, k, 2);
-                amrex::Real const k4 = Ky(i, j, k, 3);
-                amrex::Real const k5 = Ky(i, j, k, 4);
-                amrex::Real const k6 = By(i, j, k) - By_old(i, j, k)
-                                        - a61*k1 - a62*k2 - a63*k3 - a64*k4 - a65*k5;
-                Ky(i, j, k, 1) = k6;
-                By(i, j, k) = By_old(i, j, k) + b1*k1 + b3*k3 + b4*k4 + b5*k5;
-                if (tjy.contains(amrex::IntVect(AMREX_D_DECL(i, j, k)))) {
-                    error_y(i, j, k) = e1*k1 + e3*k3 + e4*k4 + e5*k5 + e6*k6;
+                for (int c = 0; c < nc; ++c) {
+                    amrex::Real const k1 = Ky(i, j, k, 0*nc + c);
+                    amrex::Real const k2 = Ky(i, j, k, 1*nc + c);
+                    amrex::Real const k3 = Ky(i, j, k, 2*nc + c);
+                    amrex::Real const k4 = Ky(i, j, k, 3*nc + c);
+                    amrex::Real const k5 = Ky(i, j, k, 4*nc + c);
+                    amrex::Real const k6 = By(i, j, k, c) - By_old(i, j, k, c)
+                                            - a61*k1 - a62*k2 - a63*k3 - a64*k4 - a65*k5;
+                    Ky(i, j, k, 1*nc + c) = k6;
+                    By(i, j, k, c) = By_old(i, j, k, c) + b1*k1 + b3*k3 + b4*k4 + b5*k5;
+                    if (tjy.contains(amrex::IntVect(AMREX_D_DECL(i, j, k)))) {
+                        error_y(i, j, k, c) = e1*k1 + e3*k3 + e4*k4 + e5*k5 + e6*k6;
+                    }
                 }
             },
             [=] AMREX_GPU_DEVICE (int i, int j, int k){
-                amrex::Real const k1 = Kz(i, j, k, 0);
-                amrex::Real const k2 = Kz(i, j, k, 1);
-                amrex::Real const k3 = Kz(i, j, k, 2);
-                amrex::Real const k4 = Kz(i, j, k, 3);
-                amrex::Real const k5 = Kz(i, j, k, 4);
-                amrex::Real const k6 = Bz(i, j, k) - Bz_old(i, j, k)
-                                        - a61*k1 - a62*k2 - a63*k3 - a64*k4 - a65*k5;
-                Kz(i, j, k, 1) = k6;
-                Bz(i, j, k) = Bz_old(i, j, k) + b1*k1 + b3*k3 + b4*k4 + b5*k5;
-                if (tjz.contains(amrex::IntVect(AMREX_D_DECL(i, j, k)))) {
-                    error_z(i, j, k) = e1*k1 + e3*k3 + e4*k4 + e5*k5 + e6*k6;
+                for (int c = 0; c < nc; ++c) {
+                    amrex::Real const k1 = Kz(i, j, k, 0*nc + c);
+                    amrex::Real const k2 = Kz(i, j, k, 1*nc + c);
+                    amrex::Real const k3 = Kz(i, j, k, 2*nc + c);
+                    amrex::Real const k4 = Kz(i, j, k, 3*nc + c);
+                    amrex::Real const k5 = Kz(i, j, k, 4*nc + c);
+                    amrex::Real const k6 = Bz(i, j, k, c) - Bz_old(i, j, k, c)
+                                            - a61*k1 - a62*k2 - a63*k3 - a64*k4 - a65*k5;
+                    Kz(i, j, k, 1*nc + c) = k6;
+                    Bz(i, j, k, c) = Bz_old(i, j, k, c) + b1*k1 + b3*k3 + b4*k4 + b5*k5;
+                    if (tjz.contains(amrex::IntVect(AMREX_D_DECL(i, j, k)))) {
+                        error_z(i, j, k, c) = e1*k1 + e3*k3 + e4*k4 + e5*k5 + e6*k6;
+                    }
                 }
             }
         );
@@ -2957,8 +3186,10 @@ amrex::Real HybridPICModel::BfieldEvolveRKF45 (
     amrex::Real err_norm = 0._rt;
     amrex::Real B4_norm  = 0._rt;
     for (int ii = 0; ii < 3; ii++) {
-        err_norm = std::max(err_norm, err_scratch[ii].norm0(/*comp=*/0, /*nghost=*/0, /*local=*/true));
-        B4_norm  = std::max(B4_norm,  Bfield[lev][ii]->norm0(/*comp=*/0, /*nghost=*/0, /*local=*/true));
+        for (int c = 0; c < nc; ++c) {
+            err_norm = std::max(err_norm, err_scratch[ii].norm0(c, /*nghost=*/0, /*local=*/true));
+            B4_norm  = std::max(B4_norm,  Bfield[lev][ii]->norm0(c, /*nghost=*/0, /*local=*/true));
+        }
     }
     amrex::ParallelDescriptor::ReduceRealMax({err_norm, B4_norm});
     return err_norm / (m_substep_atol + m_substep_rtol * B4_norm);
@@ -2972,22 +3203,52 @@ void HybridPICModel::FieldPush (
     ablastr::fields::MultiLevelScalarField const& rhofield,
     amrex::Vector<std::array< std::unique_ptr<amrex::iMultiFab>,3 > >& eb_update_E,
     amrex::Real dt, SubcyclingHalf subcycling_half,
-    IntVect ng, std::optional<bool> nodal_sync )
+    IntVect ng, std::optional<bool> nodal_sync, int ngrow, bool exchange,
+    bool local_filter )
 {
     auto& warpx = WarpX::GetInstance();
 
     amrex::Real const t_old = warpx.gett_old(0);
 
-    // Calculate J = curl x B / mu0 - J_ext
-    CalculatePlasmaCurrent(Bfield, eb_update_E);
+    // Calculate J = curl x B / mu0 - J_ext. With local filter inputs, J is
+    // needed as far out as the Hall-term filter reads it, 2 npass guard
+    // layers beyond E.
+    int ngrow_J = local_filter ? ngrow + 2 * m_hall_filter_npass : ngrow;
+    // The Laplacian of J in the hyper-resistive term reads J one layer beyond
+    // E. Without extra layers (ngrow = 0), J is calculated on one guard layer
+    // anyway.
+    if (m_include_hyper_resistivity_term && ngrow > 0) {
+        ngrow_J = std::max(ngrow_J, ngrow + 1);
+    }
+    CalculatePlasmaCurrent(Bfield, eb_update_E, ngrow_J);
+
     // Calculate the E-field from Ohm's law
-    HybridPICSolveE(Efield, Jfield, Bfield, rhofield, eb_update_E, true);
-    // Call FillBoundary if a collocated grid is used
+    m_hall_filter_local_inputs = local_filter;
+    HybridPICSolveE(Efield, Jfield, Bfield, rhofield, eb_update_E, true, ngrow);
+    m_hall_filter_local_inputs = false;
+    // Call FillBoundary if a collocated grid is used followed by the boundary
+    // application (for the same reason as with the B-field below)
     if (Bz_IndexType[0] == Ez_IndexType[0]) {
         warpx.FillBoundaryE(ng, nodal_sync);
+        for (int lev = 0; lev <= warpx.finestLevel(); ++lev) {
+            warpx.ApplyEfieldBoundary(lev, PatchType::fine, t_old + warpx.getdt(0));
+        }
     }
 
     // Push forward the B-field using Faraday's law
-    warpx.EvolveB(dt, subcycling_half, t_old);
-    warpx.FillBoundaryB(ng, nodal_sync);
+    warpx.EvolveB(dt, subcycling_half, t_old, ngrow);
+    if (!exchange) { return; }
+    {
+        BL_PROFILE("HybridPIC::FieldPush_FillBoundaryB");
+        warpx.FillBoundaryB(ng, nodal_sync);
+    }
+    // EvolveB applied the field boundary conditions before the exchange, so
+    // guard cells outside the domain that mirror guard cells of a neighboring
+    // box (e.g., where a PEC wall meets a box boundary) still hold values from
+    // before the exchange. Apply the boundary conditions again to update them.
+    // This is safe because the boundary conditions allowed with the hybrid
+    // solver give the same result when applied twice.
+    for (int lev = 0; lev <= warpx.finestLevel(); ++lev) {
+        warpx.ApplyBfieldBoundary(lev, PatchType::fine, subcycling_half, t_old + dt);
+    }
 }

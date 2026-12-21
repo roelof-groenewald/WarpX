@@ -22,8 +22,10 @@
 
 #include <AMReX.H>
 #include <AMReX_Array4.H>
+#include <AMReX_Box.H>
 #include <AMReX_Config.H>
 #include <AMReX_Extension.H>
+#include <AMReX_Geometry.H>
 #include <AMReX_GpuAtomic.H>
 #include <AMReX_GpuContainers.H>
 #include <AMReX_GpuControl.H>
@@ -31,6 +33,7 @@
 #include <AMReX_GpuLaunch.H>
 #include <AMReX_GpuQualifiers.H>
 #include <AMReX_IndexType.H>
+#include <AMReX_IntVect.H>
 #include <AMReX_LayoutData.H>
 #include <AMReX_MFIter.H>
 #include <AMReX_MultiFab.H>
@@ -54,8 +57,19 @@ void FiniteDifferenceSolver::EvolveB (
     PatchType patch_type,
     [[maybe_unused]] std::array< std::unique_ptr<amrex::iMultiFab>, 3 >& flag_info_cell,
     [[maybe_unused]] std::array< std::unique_ptr<amrex::LayoutData<FaceInfoBox> >, 3 >& borrowing,
-    [[maybe_unused]] amrex::Real const dt )
+    [[maybe_unused]] amrex::Real const dt,
+    int const ngrow )
 {
+#if defined(WARPX_DIM_RZ) || defined(WARPX_DIM_RCYLINDER) || defined(WARPX_DIM_RSPHERE)
+    WARPX_ALWAYS_ASSERT_WITH_MESSAGE(ngrow == 0,
+        "EvolveB: updating guard cells (ngrow > 0) is not implemented in radial geometries.");
+#else
+    WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
+        ngrow == 0 || (m_fdtd_algo == ElectromagneticSolverAlgo::HybridPIC &&
+                       m_grid_type != GridType::Collocated),
+        "EvolveB: updating guard cells (ngrow > 0) is only implemented for the "
+        "hybrid-PIC solver on a staggered grid.");
+#endif
 
 #if defined(WARPX_DIM_RSPHERE)
     amrex::ignore_unused(fields, lev, patch_type, flag_info_cell, borrowing, dt);
@@ -99,16 +113,16 @@ void FiniteDifferenceSolver::EvolveB (
 
     if (m_grid_type == GridType::Collocated) {
 
-        EvolveBCartesian <CartesianNodalAlgorithm> ( Bfield, Efield, Gfield, lev, dt );
+        EvolveBCartesian <CartesianNodalAlgorithm> ( Bfield, Efield, Gfield, lev, dt, ngrow );
 
     } else if ((m_fdtd_algo == ElectromagneticSolverAlgo::Yee) ||
                (m_fdtd_algo == ElectromagneticSolverAlgo::HybridPIC)) {
 
-        EvolveBCartesian <CartesianYeeAlgorithm> ( Bfield, Efield, Gfield, lev, dt );
+        EvolveBCartesian <CartesianYeeAlgorithm> ( Bfield, Efield, Gfield, lev, dt, ngrow );
 
     } else if (m_fdtd_algo == ElectromagneticSolverAlgo::CKC) {
 
-        EvolveBCartesian <CartesianCKCAlgorithm> ( Bfield, Efield, Gfield, lev, dt );
+        EvolveBCartesian <CartesianCKCAlgorithm> ( Bfield, Efield, Gfield, lev, dt, ngrow );
     } else if (m_fdtd_algo == ElectromagneticSolverAlgo::ECT) {
         EvolveBCartesianECT(Bfield, face_areas, area_mod, ECTRhofield, Venl, flag_info_cell,
                             borrowing, lev, dt);
@@ -126,7 +140,20 @@ void FiniteDifferenceSolver::EvolveBCartesian (
     ablastr::fields::VectorField const& Bfield,
     ablastr::fields::VectorField const& Efield,
     amrex::MultiFab const * Gfield,
-    int lev, amrex::Real const dt ) {
+    int lev, amrex::Real const dt, int const ngrow ) {
+
+    // Updating B on `ngrow` guard cells reads E on as many guard cells.
+    if (ngrow > 0) {
+        WARPX_ALWAYS_ASSERT_WITH_MESSAGE(Gfield == nullptr,
+            "EvolveBCartesian: ngrow > 0 is not implemented with div(B) cleaning.");
+        for (int idim = 0; idim < 3; ++idim) {
+            WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
+                Bfield[idim]->nGrowVect().allGE(amrex::IntVect(ngrow)) &&
+                Efield[idim]->nGrowVect().allGE(amrex::IntVect(ngrow)),
+                "EvolveBCartesian: Bfield and Efield need ngrow guard cells.");
+        }
+    }
+    amrex::Geometry const& geom = WarpX::GetInstance().Geom(lev);
 
     amrex::LayoutData<amrex::Real>* cost = WarpX::getCosts(lev);
 
@@ -158,9 +185,10 @@ void FiniteDifferenceSolver::EvolveBCartesian (
         auto const n_coefs_z = static_cast<int>(m_stencil_coefs_z.size());
 
         // Extract tileboxes for which to loop
-        Box const& tbx  = mfi.tilebox(Bfield[0]->ixType().toIntVect());
-        Box const& tby  = mfi.tilebox(Bfield[1]->ixType().toIntVect());
-        Box const& tbz  = mfi.tilebox(Bfield[2]->ixType().toIntVect());
+        IntVect const ng(ngrow);
+        Box const tbx = GrownTileBoxInDomain(mfi, Bfield[0]->ixType(), ng, geom, 0);
+        Box const tby = GrownTileBoxInDomain(mfi, Bfield[1]->ixType(), ng, geom, 0);
+        Box const tbz = GrownTileBoxInDomain(mfi, Bfield[2]->ixType(), ng, geom, 0);
 
         // Loop over the cells and update the fields
         amrex::ParallelFor(tbx, tby, tbz,

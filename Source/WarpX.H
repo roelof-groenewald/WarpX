@@ -17,6 +17,7 @@
 #include "Diagnostics/MultiDiagnostics_fwd.H"
 #include "Diagnostics/ReducedDiags/MultiReducedDiags_fwd.H"
 #include "EmbeddedBoundary/WarpXFaceInfoBox_fwd.H"
+#include "FieldSolver/ElectrostaticSolvers/DielectricMaterials_fwd.H"
 #include "FieldSolver/ElectrostaticSolvers/ElectrostaticSolver_fwd.H"
 #include "FieldSolver/FiniteDifferenceSolver/FiniteDifferenceSolver_fwd.H"
 #include "FieldSolver/FiniteDifferenceSolver/HybridPICModel/HybridPICModel_fwd.H"
@@ -472,13 +473,18 @@ public:
     void ResetProbDomain (const amrex::RealBox& rb);
     void EvolveE (         amrex::Real dt, amrex::Real start_time);
     void EvolveE (int lev, amrex::Real dt, amrex::Real start_time);
-    void EvolveB (         amrex::Real dt, SubcyclingHalf subcycling_half, amrex::Real start_time);
-    void EvolveB (int lev, amrex::Real dt, SubcyclingHalf subcycling_half, amrex::Real start_time);
+    /** Advance B by dt. `ngrow` guard cells of B are updated besides the
+     *  valid cells (hybrid-PIC solver only, see FiniteDifferenceSolver::EvolveB). */
+    void EvolveB (         amrex::Real dt, SubcyclingHalf subcycling_half, amrex::Real start_time,
+                           int ngrow = 0);
+    void EvolveB (int lev, amrex::Real dt, SubcyclingHalf subcycling_half, amrex::Real start_time,
+                           int ngrow = 0);
     void EvolveF (         amrex::Real dt, int rho_comp);
     void EvolveF (int lev, amrex::Real dt, int rho_comp);
     void EvolveG (         amrex::Real dt);
     void EvolveG (int lev, amrex::Real dt);
-    void EvolveB (int lev, PatchType patch_type, amrex::Real dt, SubcyclingHalf subcycling_half, amrex::Real start_time);
+    void EvolveB (int lev, PatchType patch_type, amrex::Real dt, SubcyclingHalf subcycling_half, amrex::Real start_time,
+                  int ngrow = 0);
     void EvolveE (int lev, PatchType patch_type, amrex::Real dt, amrex::Real start_time);
     void EvolveF (int lev, PatchType patch_type, amrex::Real dt, int rho_comp);
     void EvolveG (int lev, PatchType patch_type, amrex::Real dt);
@@ -910,6 +916,7 @@ public:
     [[nodiscard]] amrex::IntVect get_ng_depos_J() const {return guard_cells.ng_depos_J;}
     [[nodiscard]] amrex::IntVect get_ng_depos_rho() const {return guard_cells.ng_depos_rho;}
     [[nodiscard]] amrex::IntVect get_ng_fieldgather () const {return guard_cells.ng_FieldGather;}
+    [[nodiscard]] amrex::IntVect get_ng_fieldsolver () const {return guard_cells.ng_FieldSolver;}
 
     /** Coarsest-level Domain Decomposition
      *
@@ -1067,8 +1074,8 @@ public:
     //! Tagging cells for refinement
     void ErrorEst (int lev, amrex::TagBoxArray& tags, amrex::Real time, int /*ngrow*/) final;
 
-    // Return the accelerator lattice instance defined at the given refinement level
-    const AcceleratorLattice& get_accelerator_lattice (int lev) {return *(m_accelerator_lattice[lev]);}
+    // Return the accelerator lattice, which is shared by all levels of refinement
+    const AcceleratorLattice& get_accelerator_lattice () {return *m_accelerator_lattice;}
 
     // for cuda
     void BuildBufferMasksInBox ( amrex::Box tbx, amrex::IArrayBox &buffer_mask,
@@ -1108,6 +1115,7 @@ public:
     // Field container
     ablastr::fields::MultiFabRegister m_fields;
     ablastr::fields::MultiFabRegister& GetMultiFabRegister() {return m_fields;}
+    [[nodiscard]] bool HasDielectricMaterials () const;
 
     //! Use this function to override the Level 0 grids made by AMReX.
     //! This function is called in amrex::AmrCore::InitFromScratch.
@@ -1486,6 +1494,7 @@ private:
 
     // Electrostatic solver
     std::unique_ptr<ElectrostaticSolver> m_electrostatic_solver;
+    std::unique_ptr<DielectricMaterials> m_dielectric_materials;
 
     // Hybrid PIC algorithm parameters
     std::unique_ptr<HybridPICModel> m_hybrid_pic_model;
@@ -1607,7 +1616,7 @@ private:
     std::unique_ptr<ParticleBoundaryBuffer> m_particle_boundary_buffer;
 
     // Accelerator lattice elements
-    amrex::Vector< std::unique_ptr<AcceleratorLattice> > m_accelerator_lattice;
+    std::unique_ptr<AcceleratorLattice> m_accelerator_lattice;
 
     //
     // Embedded Boundary

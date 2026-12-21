@@ -32,9 +32,11 @@
 #include <AMReX_REAL.H>
 #include <AMReX_BoxArray.H>
 #include <AMReX_IntVect.H>
+#include <AMReX_iMultiFab.H>
 #include <AMReX_DistributionMapping.H>
 #include <AMReX_Enum.H>
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <optional>
@@ -111,20 +113,28 @@ public:
      *
      * \param[in] Bfield       Magnetic field from which the current is calculated.
      * \param[in] eb_update_E  Indicate in which cell J should be calculated (related to embedded boundaries).
+     * \param[in] ngrow        Number of guard cells of E that the subsequent
+     *                         HybridPICSolveE updates (see
+     *                         FiniteDifferenceSolver::CalculateCurrentAmpere).
      */
     void CalculatePlasmaCurrent (
         ablastr::fields::MultiLevelVectorField const& Bfield,
-        amrex::Vector<std::array< std::unique_ptr<amrex::iMultiFab>,3 > >& eb_update_E
+        amrex::Vector<std::array< std::unique_ptr<amrex::iMultiFab>,3 > >& eb_update_E,
+        int ngrow = 0
     ) const;
     void CalculatePlasmaCurrent (
         ablastr::fields::VectorField const& Bfield,
         std::array< std::unique_ptr<amrex::iMultiFab>,3 >& eb_update_E,
-        int lev
+        int lev,
+        int ngrow = 0
     ) const;
 
     /**
      * \brief
      * Function to update the E-field using Ohm's law (hybrid-PIC model).
+     *
+     * \param[in] ngrow Number of guard cells of E to update besides the valid
+     *                  cells (see FiniteDifferenceSolver::HybridPICSolveE).
      */
     void HybridPICSolveE (
         ablastr::fields::MultiLevelVectorField const& Efield,
@@ -132,7 +142,7 @@ public:
         ablastr::fields::MultiLevelVectorField const& Bfield,
         ablastr::fields::MultiLevelScalarField const& rhofield,
         amrex::Vector<std::array< std::unique_ptr<amrex::iMultiFab>,3 > >& eb_update_E,
-        bool solve_for_Faraday) const;
+        bool solve_for_Faraday, int ngrow = 0) const;
 
     void HybridPICSolveE (
         ablastr::fields::VectorField const& Efield,
@@ -140,7 +150,7 @@ public:
         ablastr::fields::VectorField const& Bfield,
         amrex::MultiFab const& rhofield,
         std::array< std::unique_ptr<amrex::iMultiFab>,3 >& eb_update_E,
-        int lev, bool solve_for_Faraday) const;
+        int lev, bool solve_for_Faraday, int ngrow = 0) const;
 
     void HybridPICSolveE (
         ablastr::fields::VectorField const& Efield,
@@ -148,7 +158,7 @@ public:
         ablastr::fields::VectorField const& Bfield,
         amrex::MultiFab const& rhofield,
         std::array< std::unique_ptr<amrex::iMultiFab>,3 >& eb_update_E,
-        int lev, PatchType patch_type, bool solve_for_Faraday) const;
+        int lev, PatchType patch_type, bool solve_for_Faraday, int ngrow = 0) const;
 
     void BfieldEvolve (
         ablastr::fields::MultiLevelVectorField const& Bfield,
@@ -195,7 +205,8 @@ public:
         ablastr::fields::MultiLevelScalarField const& rhofield,
         amrex::Vector<std::array< std::unique_ptr<amrex::iMultiFab>,3 > >& eb_update_E,
         amrex::Real dt, SubcyclingHalf subcycling_half,
-        amrex::IntVect ng, std::optional<bool> nodal_sync);
+        amrex::IntVect ng, std::optional<bool> nodal_sync,
+        int ngrow = 0, bool exchange = true, bool local_filter = false);
 
     /**
      * \brief
@@ -467,6 +478,28 @@ public:
      *  stress and slowly decay toward 2*n_attempts (absolute minimum 2). */
     int m_substeps = 10;
 
+    // MEASUREMENT: compute RK4 stages 1 and 3 on one extra guard layer and
+    // exchange B once per two stages (set per step in BfieldEvolve).
+    bool m_wide_halo = false;
+    // MEASUREMENT: compute the inputs of the Hall-term filter in the RK4
+    // stages on the guard cells of each box instead of exchanging them (set
+    // per step in BfieldEvolve).
+    bool m_local_filter = false;
+    // Whether the current E-solve computes the inputs of the Hall-term filter
+    // on the guard cells of each box (set by FieldPush).
+    bool m_hall_filter_local_inputs = false;
+
+    /** MEASUREMENT: number of guard layers of B that one RK4 stage reads
+     *  beyond the layers of B that it updates. The curl of B and the Hall
+     *  term reach one layer; local filter inputs reach 2 npass + 1, and the
+     *  Laplacian of J in the hyper-resistive term reaches 2. */
+    [[nodiscard]] int RK4StageReach (bool local_filter) const
+    {
+        int reach = local_filter ? 2 * m_hall_filter_npass + 1 : 1;
+        if (m_include_hyper_resistivity_term) { reach = std::max(reach, 2); }
+        return reach;
+    }
+
     /** Intervals to use RKF45 integrator and to update substeps parameter */
     ablastr::utils::text::IntervalsParser m_rkf45_intervals;
     /** Relative tolerance for RKF45 adaptive substep error control */
@@ -481,6 +514,25 @@ public:
     int m_max_substep_attempts = 250;
 
     bool m_holmstrom_vacuum_region = false;
+
+    /** Number of passes of the field-aligned filter applied to the electron
+     *  current and density and to the Hall term (see
+     *  hybrid_pic_model.hall_filter_npass). */
+    int m_hall_filter_npass = 0;
+    /** Largest supported number of Hall-term filter passes. */
+    static constexpr int hall_filter_max_npass = 4;
+    /** Whether the Hall term is filtered. */
+    [[nodiscard]] bool UseHallFilter () const { return m_hall_filter_npass > 0; }
+    /** Field strength (T) at and above which the Hall-term filter acts at
+     *  full strength; below it the strength scales with |B|
+     *  (hybrid_pic_model.hall_filter_bref). */
+    amrex::Real m_hall_filter_bref = 0.0;
+    /** With embedded boundaries: 1 on the edges of the nodal grid whose E
+     *  point the solver updates, 0 elsewhere, one component per direction
+     *  (see CalculateFilteredHallTerm in HybridPICSolveE.cpp). It depends
+     *  only on the grids and the embedded boundaries, so it is computed on
+     *  first use and again when the grids change. */
+    mutable std::unique_ptr<amrex::iMultiFab> m_hall_filter_eb_edges;
 
     /** Density sampling for the vacuum-seam decision, see VacuumSeamSwitchMode. */
     VacuumSeamSwitchMode m_vacuum_seam_switch_mode = VacuumSeamSwitchMode::Edge;

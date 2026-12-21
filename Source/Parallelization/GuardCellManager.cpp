@@ -29,6 +29,7 @@
 #include <AMReX_SPACE.H>
 
 #include <algorithm>
+#include <cstdlib>
 
 using namespace amrex;
 
@@ -202,6 +203,13 @@ guardCellManager::Init (
         ng_alloc_Rho += extra;
     }
 
+    // MEASUREMENT: the hybrid-PIC wide-halo RK4 schedule needs J on at least
+    // two guard layers (the deposition region is unchanged).
+    if (electromagnetic_solver_id == ElectromagneticSolverAlgo::HybridPIC) {
+        ng_alloc_J.max(amrex::IntVect(2));
+        ng_alloc_Rho.max(amrex::IntVect(2));
+    }
+
     // After pushing particle
     int ng_alloc_F_int = (do_moving_window) ? 2 : 0;
     // CKC solver requires one additional guard cell
@@ -330,6 +338,29 @@ guardCellManager::Init (
     if ((electromagnetic_solver_id == ElectromagneticSolverAlgo::HybridPIC) &&
         (ng_FieldSolver < IntVect(AMREX_D_DECL(2, 2, 2)))) {
         ng_FieldSolver += 1;
+    }
+
+    // MEASUREMENT: with WARPX_HYBRID_LOCAL_FILTER=1, the hybrid-PIC RK4 stages
+    // compute the inputs of the Hall-term filter on the guard cells of their
+    // own boxes instead of exchanging them, so each stage reads B, J and rho
+    // 2 npass + 1 guard layers beyond those it writes. B is exchanged on that
+    // many layers, or twice as many with WARPX_HYBRID_WIDE_HALO=1, where one
+    // exchange serves two stages.
+    if (electromagnetic_solver_id == ElectromagneticSolverAlgo::HybridPIC) {
+        auto const env_set = [] (char const* name) {
+            char const* env = std::getenv(name);
+            return env && std::atoi(env) > 0;
+        };
+        int npass = 0;
+        const amrex::ParmParse pp_hybrid("hybrid_pic_model");
+        utils::parser::queryWithParser(pp_hybrid, "hall_filter_npass", npass);
+        if (env_set("WARPX_HYBRID_LOCAL_FILTER") && npass > 0) {
+            int const reach = 2 * npass + 1;
+            amrex::IntVect const ng_local(env_set("WARPX_HYBRID_WIDE_HALO") ? 2 * reach : reach);
+            ng_FieldSolver.max(ng_local);
+            ng_alloc_J.max(ng_local);
+            ng_alloc_Rho.max(ng_local);
+        }
     }
 
     // Number of guard cells is the max of that determined by particle shape factor and

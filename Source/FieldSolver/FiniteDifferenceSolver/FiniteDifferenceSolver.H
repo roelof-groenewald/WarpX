@@ -54,12 +54,20 @@ class FiniteDifferenceSolver
             std::array<amrex::Real,3> cell_size,
             ablastr::utils::enums::GridType grid_type );
 
+        /** \brief Update the B field over one time step
+         *
+         * \param[in] ngrow number of guard cells of B to update besides the
+         *            valid cells, only supported by the hybrid-PIC solver on a
+         *            staggered Cartesian grid. E must hold valid data in as many
+         *            guard cells. Never extends past non-periodic domain boundaries.
+         */
         void EvolveB ( ablastr::fields::MultiFabRegister& fields,
                        int lev,
                        PatchType patch_type,
                        std::array< std::unique_ptr<amrex::iMultiFab>, 3 >& flag_info_cell,
                        std::array< std::unique_ptr<amrex::LayoutData<FaceInfoBox> >, 3 >& borrowing,
-                       amrex::Real dt );
+                       amrex::Real dt,
+                       int ngrow = 0 );
 
         void EvolveE ( ablastr::fields::MultiFabRegister & fields,
                        int lev,
@@ -156,6 +164,10 @@ class FiniteDifferenceSolver
           * \param[in] lev  level number for the calculation
           * \param[in] hybrid_model instance of the hybrid-PIC model
           * \param[in] solve_for_Faraday boolean flag for whether the E-field is solved to be used in Faraday's equation
+          * \param[in] ngrow number of guard cells of E to update besides the valid
+          *            cells (Cartesian geometry only). The other fields must hold
+          *            valid data in ngrow+1 guard cells (ngrow for Efield_external).
+          *            Never extends past non-periodic domain boundaries.
           */
         void HybridPICSolveE ( ablastr::fields::VectorField const& Efield,
                                ablastr::fields::VectorField & Jfield,
@@ -165,7 +177,8 @@ class FiniteDifferenceSolver
                                amrex::MultiFab const& Pefield,
                                std::array< std::unique_ptr<amrex::iMultiFab>,3> const& eb_update_E,
                                int lev, HybridPICModel const* hybrid_model,
-                               bool solve_for_Faraday );
+                               bool solve_for_Faraday,
+                               int ngrow = 0 );
 
         /**
           * \brief Calculation of total current using Ampere's law (without
@@ -175,12 +188,19 @@ class FiniteDifferenceSolver
           * \param[in] Bfield   vector of magnetic field MultiFabs at a given level
           * \param[in] eb_update_E indicate in which cell E should be updated (related to embedded boundaries)
           * \param[in] lev  level number for the calculation
+          * \param[in] ngrow number of guard cells of E that the subsequent
+          *            HybridPICSolveE updates (Cartesian geometry only). J is then
+          *            computed on ngrow+1 guard cells along the directions in which
+          *            it is cell-centered, ngrow along the others, and on at least
+          *            one guard cell, which may lie outside the domain. B must hold
+          *            valid data in ngrow+1 guard cells.
           */
         void CalculateCurrentAmpere (
             ablastr::fields::VectorField& Jfield,
             ablastr::fields::VectorField const& Bfield,
             std::array< std::unique_ptr<amrex::iMultiFab>,3> const& eb_update_E,
-            int lev );
+            int lev,
+            int ngrow = 0 );
 
         /**
           * \brief Calculation of B field from the vector potential A
@@ -307,6 +327,18 @@ class FiniteDifferenceSolver
         amrex::Gpu::DeviceVector<amrex::Real> m_stencil_coefs_y;
         amrex::Gpu::DeviceVector<amrex::Real> m_stencil_coefs_z;
 #endif
+
+        /** \brief Tile box of `mfi` for index type `ix_type`, grown by `ngrow`
+         * guard cells, but reaching at most `n_outside` cells past the
+         * non-periodic domain boundaries of `geom`.
+         *
+         * The box is only clipped along non-periodic directions in which
+         * `ngrow` exceeds `n_outside`, so it equals `mfi.tilebox(ix_type, ngrow)`
+         * whenever no clipping is needed.
+         */
+        static amrex::Box GrownTileBoxInDomain (
+            amrex::MFIter const& mfi, amrex::IndexType ix_type,
+            amrex::IntVect const& ngrow, amrex::Geometry const& geom, int n_outside );
 
     public:
         // The member functions below contain extended __device__ lambda.
@@ -475,7 +507,7 @@ class FiniteDifferenceSolver
             ablastr::fields::VectorField const& Bfield,
             ablastr::fields::VectorField const& Efield,
             amrex::MultiFab const * Gfield,
-            int lev, amrex::Real dt );
+            int lev, amrex::Real dt, int ngrow );
 
         template< typename T_Algo >
         void EvolveECartesian (
@@ -563,14 +595,14 @@ class FiniteDifferenceSolver
             amrex::MultiFab const& Pefield,
             std::array< std::unique_ptr<amrex::iMultiFab>,3> const& eb_update_E,
             int lev, HybridPICModel const* hybrid_model,
-            bool solve_for_Faraday );
+            bool solve_for_Faraday, int ngrow );
 
         template<typename T_Algo>
         void CalculateCurrentAmpereCartesian (
             ablastr::fields::VectorField& Jfield,
             ablastr::fields::VectorField const& Bfield,
             std::array< std::unique_ptr<amrex::iMultiFab>,3> const& eb_update_E,
-            int lev
+            int lev, int ngrow
         );
 
         template<typename T_Algo>

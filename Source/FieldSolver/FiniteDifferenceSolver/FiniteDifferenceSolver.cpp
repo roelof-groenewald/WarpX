@@ -22,10 +22,16 @@
 #endif
 
 #include <AMReX.H>
+#include <AMReX_Box.H>
+#include <AMReX_Geometry.H>
 #include <AMReX_GpuDevice.H>
+#include <AMReX_IndexType.H>
+#include <AMReX_IntVect.H>
+#include <AMReX_MFIter.H>
 #include <AMReX_PODVector.H>
 #include <AMReX_Vector.H>
 
+#include <algorithm>
 #include <vector>
 
 /* This function initializes the stencil coefficients for the chosen finite-difference algorithm */
@@ -117,4 +123,20 @@ FiniteDifferenceSolver::FiniteDifferenceSolver (
                           m_stencil_coefs_z.begin());
     amrex::Gpu::synchronize();
 #endif
+}
+
+amrex::Box
+FiniteDifferenceSolver::GrownTileBoxInDomain (
+    amrex::MFIter const& mfi, amrex::IndexType const ix_type,
+    amrex::IntVect const& ngrow, amrex::Geometry const& geom, int const n_outside )
+{
+    amrex::Box bx = mfi.tilebox(ix_type.toIntVect(), ngrow);
+    amrex::Box const domain = amrex::convert(geom.Domain(), ix_type);
+    for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
+        if (!geom.isPeriodic(idim) && ngrow[idim] > n_outside) {
+            bx.setSmall(idim, std::max(bx.smallEnd(idim), domain.smallEnd(idim) - n_outside));
+            bx.setBig(idim, std::min(bx.bigEnd(idim), domain.bigEnd(idim) + n_outside));
+        }
+    }
+    return bx;
 }

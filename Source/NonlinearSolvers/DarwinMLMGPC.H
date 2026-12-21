@@ -132,12 +132,19 @@ class DarwinMLMGPC : public Preconditioner<T,Ops>
          */
         [[nodiscard]] inline bool IsDefined () const override { return m_is_defined; }
 
+        /**
+         * \brief Fill the EB penalty and the coefficients of both solves
+         *  from the EB update flags of B
+         */
+        void ComputeEBCoefficients ();
+
     protected:
 
         bool m_is_defined = false;
 
         bool m_verbose = false;
         bool m_bottom_verbose = false;
+        int m_chi_pairing = 0;
         bool m_agglomeration = true;
         bool m_consolidation = true;
 
@@ -186,12 +193,6 @@ class DarwinMLMGPC : public Preconditioner<T,Ops>
         amrex::Array<amrex::MultiFab, AMREX_SPACEDIM> m_eb_bcoef[3];
 
         /**
-         * \brief Fill the EB penalty and the coefficients of both solves
-         *  from the EB update flags of B
-         */
-        void ComputeEBCoefficients ();
-
-        /**
          * \brief Cell-centered scratch shared by the per-component solves:
          *  RHS, intermediate (Poisson) solution, and final (Helmholtz)
          *  solution. The final solution carries one guard layer for the map
@@ -222,6 +223,7 @@ void DarwinMLMGPC<T,Ops>::printParameters () const
     auto pc_name = getEnumNameString(PreconditionerType::pc_darwin_mlmg);
     Print() << pc_name << " verbose:              " << (m_verbose?"true":"false") << "\n";
     Print() << pc_name << " bottom verbose:       " << (m_bottom_verbose?"true":"false") << "\n";
+    Print() << pc_name << " chi pairing (test):   " << m_chi_pairing << "\n";
     Print() << pc_name << " max iter (V-cycles):  " << m_max_iter << "\n";
     Print() << pc_name << " agglomeration:        " << m_agglomeration << "\n";
     Print() << pc_name << " consolidation:        " << m_consolidation << "\n";
@@ -236,6 +238,7 @@ void DarwinMLMGPC<T,Ops>::readParameters ()
     const amrex::ParmParse pp(amrex::getEnumNameString(PreconditionerType::pc_darwin_mlmg));
     pp.query("verbose", m_verbose);
     pp.query("bottom_verbose", m_bottom_verbose);
+    pp.query("chi_pairing", m_chi_pairing);
     pp.query("max_iter", m_max_iter);
     pp.query("agglomeration", m_agglomeration);
     pp.query("consolidation", m_consolidation);
@@ -366,6 +369,39 @@ void DarwinMLMGPC<T,Ops>::Update ()
         "DarwinMLMGPC::Update() called on undefined object" );
 
     m_ops->ComputeScaledMassMatrixCC(m_chi_cc[0], m_chi_cc[1], m_chi_cc[2]);
+    // The diagonal block of curl(chi curl(Z)) for component c only holds the
+    // chi of the OTHER two directions, e.g. -d_x(chi_yy d_x) - d_y(chi_xx d_y)
+    // for Z_z. With a strongly magnetized plasma chi_parallel >> chi_perp, so
+    // using chi_cc itself is wrong by that ratio.
+    // 0: chi_cc (original), 1: arithmetic, 2: geometric mean of the other two
+    if (m_chi_pairing > 0) {
+        const int mode = m_chi_pairing;
+#ifdef AMREX_USE_OMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
+        for (amrex::MFIter mfi(m_chi_cc[0], amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi)
+        {
+            const amrex::Box& tbx = mfi.tilebox();
+            amrex::Array4<amrex::Real> const& cx = m_chi_cc[0].array(mfi);
+            amrex::Array4<amrex::Real> const& cy = m_chi_cc[1].array(mfi);
+            amrex::Array4<amrex::Real> const& cz = m_chi_cc[2].array(mfi);
+            amrex::ParallelFor(tbx, [=] AMREX_GPU_DEVICE (int i, int j, int k)
+            {
+                const amrex::Real x = amrex::max(cx(i,j,k), amrex::Real(0.0));
+                const amrex::Real y = amrex::max(cy(i,j,k), amrex::Real(0.0));
+                const amrex::Real z = amrex::max(cz(i,j,k), amrex::Real(0.0));
+                if (mode == 1) {
+                    cx(i,j,k) = amrex::Real(0.5)*(y + z);
+                    cy(i,j,k) = amrex::Real(0.5)*(x + z);
+                    cz(i,j,k) = amrex::Real(0.5)*(x + y);
+                } else {
+                    cx(i,j,k) = std::sqrt(y*z);
+                    cy(i,j,k) = std::sqrt(x*z);
+                    cz(i,j,k) = std::sqrt(x*y);
+                }
+            });
+        }
+    }
     if (m_has_eb) {
         // The EB update flags are filled after Define() is called, so the
         // coefficients are computed at the first update.

@@ -9,6 +9,7 @@
 #ifndef DARWIN_MLMG_PC_H_
 #define DARWIN_MLMG_PC_H_
 
+#include "EmbeddedBoundary/Enabled.H"
 #include "Fields.H"
 #include "Utils/TextMsg.H"
 #include "Preconditioner.H"
@@ -60,6 +61,19 @@
  *  former and homogeneous Neumann conditions for the latter, which is why each
  *  component has its own Poisson operator, and the result is projected onto
  *  the constrained wall degrees of freedom (see SemiImplicitDarwin::ApplyPECtoZ).
+ *
+ *  With an embedded boundary (EB), the Z values on the faces masked by the
+ *  EB update flags of B are not unknowns of the solve. These faces, mapped
+ *  to the cell-centered grid with the same index identification as Z, get a
+ *  large acoef in both solves, which holds the solution near zero there.
+ *  The condition at each face of the staircase wall (between a masked and an
+ *  unmasked cell) is then set by the bcoef on that face, following the same
+ *  rule as at PEC walls: the component of Z that is nodal in the direction
+ *  normal to the face keeps bcoef = 1 (Dirichlet, against the masked cell),
+ *  the other components get bcoef = 0 (homogeneous Neumann). The Neumann
+ *  faces make the Poisson solve singular in the plasma region, so it gets a
+ *  small acoef there. The result is zeroed on the masked faces (see
+ *  SemiImplicitDarwin::ApplyEBtoZ).
  *
  *  The MLMG solves run a fixed number of V-cycles (max_iter) so the
  *  preconditioner is a fixed linear operator across a GMRES solve.
@@ -135,6 +149,15 @@ class DarwinMLMGPC : public Preconditioner<T,Ops>
         RT m_atol = 0.0;
         RT m_rtol = 0.0;
 
+        // With an embedded boundary: acoef on the masked faces, and acoef of
+        // the Poisson solve elsewhere, in units of sum_d 1/dx_d^2 (the scale
+        // of the Laplacian diagonal). GMRES iteration counts were found to be
+        // insensitive to both values over at least two orders of magnitude.
+        static constexpr RT m_eb_penalty = RT(1.0e2);
+        static constexpr RT m_eb_poisson_reg = RT(1.0e-3);
+        bool m_has_eb = false;
+        bool m_eb_coefs_set = false;
+
         Ops* m_ops = nullptr;
 
         amrex::Geometry m_geom;
@@ -146,6 +169,27 @@ class DarwinMLMGPC : public Preconditioner<T,Ops>
          *  chi_yy, chi_zz, refreshed in Update().
          */
         amrex::MultiFab m_chi_cc[3];
+
+        /**
+         * \brief Cell-centered EB penalty per Z component, added to the
+         *  Helmholtz acoef: m_eb_penalty * sum_d 1/dx_d^2 where the face is
+         *  masked by the EB update flags of B, zero elsewhere. Only defined
+         *  with an embedded boundary.
+         */
+        amrex::MultiFab m_eb_penalty_cc[3];
+
+        /**
+         * \brief Per Z component: acoef of the Poisson solve with an EB, and
+         *  the face-centered bcoef shared by both solves.
+         */
+        amrex::MultiFab m_eb_poisson_acoef_cc[3];
+        amrex::Array<amrex::MultiFab, AMREX_SPACEDIM> m_eb_bcoef[3];
+
+        /**
+         * \brief Fill the EB penalty and the coefficients of both solves
+         *  from the EB update flags of B
+         */
+        void ComputeEBCoefficients ();
 
         /**
          * \brief Cell-centered scratch shared by the per-component solves:
@@ -235,6 +279,8 @@ void DarwinMLMGPC<T,Ops>::Define ( const T& a_U,
     m_info->setConsolidation(m_consolidation);
     m_info->setMaxCoarseningLevel(m_max_coarsening_level);
 
+    m_has_eb = EB::enabled();
+
     // The Darwin solver supports periodic boundaries and conducting (PEC)
     // walls (see SemiImplicitDarwin::Define()). At a wall, the component of Z
     // that is nodal in the wall-normal direction is the wall-normal one (odd
@@ -261,7 +307,8 @@ void DarwinMLMGPC<T,Ops>::Define ( const T& a_U,
             Vector<DistributionMapping>{m_dmap}, *m_info);
         m_poisson[comp]->setDomainBC(bc_lo, bc_hi);
         m_poisson[comp]->setLevelBC(0, nullptr);
-        m_poisson[comp]->setScalars(RT(0.0), RT(1.0));
+        // With an EB, the Poisson solve gets an acoef (set in Update())
+        m_poisson[comp]->setScalars(RT(m_has_eb ? 1.0 : 0.0), RT(1.0));
         m_poisson[comp]->setACoeffs(0, RT(0.0));
         m_poisson[comp]->setBCoeffs(0, RT(1.0));
 
@@ -291,6 +338,17 @@ void DarwinMLMGPC<T,Ops>::Define ( const T& a_U,
     for (auto& chi_cc : m_chi_cc) {
         chi_cc.define(m_grids, m_dmap, 1, 0);
     }
+    if (m_has_eb) {
+        for (int comp = 0; comp < 3; ++comp) {
+            // one guard layer, to read the mask on both sides of a face
+            m_eb_penalty_cc[comp].define(m_grids, m_dmap, 1, 1);
+            m_eb_poisson_acoef_cc[comp].define(m_grids, m_dmap, 1, 0);
+            for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
+                m_eb_bcoef[comp][idim].define(
+                    amrex::convert(m_grids, IntVect::TheDimensionVector(idim)), m_dmap, 1, 0);
+            }
+        }
+    }
     m_rhs_cc.define(m_grids, m_dmap, 1, 0);
     m_mid_cc.define(m_grids, m_dmap, 1, 0);
     m_sol_cc.define(m_grids, m_dmap, 1, 1);
@@ -308,6 +366,24 @@ void DarwinMLMGPC<T,Ops>::Update ()
         "DarwinMLMGPC::Update() called on undefined object" );
 
     m_ops->ComputeScaledMassMatrixCC(m_chi_cc[0], m_chi_cc[1], m_chi_cc[2]);
+    if (m_has_eb) {
+        // The EB update flags are filled after Define() is called, so the
+        // coefficients are computed at the first update.
+        if (!m_eb_coefs_set) {
+            ComputeEBCoefficients();
+            for (int comp = 0; comp < 3; ++comp) {
+                m_poisson[comp]->setACoeffs(0, m_eb_poisson_acoef_cc[comp]);
+                const amrex::Array<amrex::MultiFab const*, AMREX_SPACEDIM> bcoef =
+                    amrex::GetArrOfConstPtrs(m_eb_bcoef[comp]);
+                m_poisson[comp]->setBCoeffs(0, bcoef);
+                m_helmholtz[comp]->setBCoeffs(0, bcoef);
+            }
+            m_eb_coefs_set = true;
+        }
+        for (int comp = 0; comp < 3; ++comp) {
+            amrex::MultiFab::Add(m_chi_cc[comp], m_eb_penalty_cc[comp], 0, 0, 1, 0);
+        }
+    }
     for (int comp = 0; comp < 3; ++comp) {
         m_helmholtz[comp]->setACoeffs(0, m_chi_cc[comp]);
     }
@@ -395,8 +471,75 @@ void DarwinMLMGPC<T,Ops>::Apply (T& a_x, const T& a_b)
     }
 
     // Project the result at conducting (PEC) walls (zero the wall-normal
-    // components on the wall), consistent with the projected operator.
+    // components on the wall), consistent with the projected operator, and
+    // zero it on the faces masked by an embedded boundary.
     m_ops->ApplyPECtoZ(x_mfarrvec[lev], lev, amrex::IntVect(0));
+    m_ops->ApplyEBtoZ(x_mfarrvec[lev], lev);
+}
+
+template <class T, class Ops>
+void DarwinMLMGPC<T,Ops>::ComputeEBCoefficients ()
+{
+    BL_PROFILE("DarwinMLMGPC::ComputeEBCoefficients()");
+    using namespace amrex;
+
+    const auto dxi = m_geom.InvCellSizeArray();
+    RT inv_dx2_sum = RT(0.0);
+    for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
+        inv_dx2_sum += dxi[idim]*dxi[idim];
+    }
+    const RT penalty = m_eb_penalty * inv_dx2_sum;
+    const RT reg = m_eb_poisson_reg * inv_dx2_sum;
+
+    // 1 on the masked faces, 0 elsewhere (valid cells), then the periodic
+    // images in the guard layer
+    m_ops->ComputeEBMaskCC(m_eb_penalty_cc[0], m_eb_penalty_cc[1], m_eb_penalty_cc[2]);
+
+    for (int comp = 0; comp < 3; ++comp) {
+        m_eb_penalty_cc[comp].FillBoundary(m_geom.periodicity());
+
+        // bcoef on the cell faces: 1, except on the faces of the staircase
+        // wall (between a masked and an unmasked cell) for the components
+        // tangential to them (Neumann). The component normal to the face is
+        // the one nodal in its direction, idim == comp (Dirichlet).
+        for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
+            const Real wall_bcoef = (idim == comp) ? 1.0_rt : 0.0_rt;
+#ifdef AMREX_USE_OMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
+            for (MFIter mfi(m_eb_bcoef[comp][idim], TilingIfNotGPU()); mfi.isValid(); ++mfi)
+            {
+                const Box& tbx = mfi.tilebox();
+                Array4<Real> const& bc = m_eb_bcoef[comp][idim].array(mfi);
+                Array4<const Real> const& mask = m_eb_penalty_cc[comp].const_array(mfi);
+                const IntVect sh = IntVect::TheDimensionVector(idim);
+                ParallelFor(tbx, [=] AMREX_GPU_DEVICE (int i, int j, int k)
+                {
+                    const Real m_lo = mask(i-sh[0], j-sh[1], k-sh[2]);
+                    const Real m_hi = mask(i, j, k);
+                    bc(i,j,k) = (m_lo != m_hi) ? wall_bcoef : 1.0_rt;
+                });
+            }
+        }
+
+        // Poisson acoef: penalty on the masked cells, small regularization
+        // elsewhere
+#ifdef AMREX_USE_OMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
+        for (MFIter mfi(m_eb_poisson_acoef_cc[comp], TilingIfNotGPU()); mfi.isValid(); ++mfi)
+        {
+            const Box& tbx = mfi.tilebox();
+            Array4<Real> const& ac = m_eb_poisson_acoef_cc[comp].array(mfi);
+            Array4<const Real> const& mask = m_eb_penalty_cc[comp].const_array(mfi);
+            ParallelFor(tbx, [=] AMREX_GPU_DEVICE (int i, int j, int k)
+            {
+                ac(i,j,k) = (mask(i,j,k) > 0.5_rt) ? penalty : reg;
+            });
+        }
+        // the mask becomes the penalty added to the Helmholtz acoef
+        m_eb_penalty_cc[comp].mult(penalty, 0, 1, 0);
+    }
 }
 
 #endif

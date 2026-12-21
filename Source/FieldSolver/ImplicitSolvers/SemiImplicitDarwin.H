@@ -21,9 +21,9 @@
 #include <AMReX_MultiFab.H>
 #include <AMReX_REAL.H>
 
-#include <array>
-
 #include "ImplicitSolver.H"
+
+#include <array>
 
 /** @file
  *  Semi-implicit Darwin field solver: advances the vector potential A
@@ -72,8 +72,7 @@ public:
                       const WarpXSolverVec&  a_Z,
                       amrex::Real      start_time,
                       int              a_nl_iter,
-                      bool             a_from_jacobian,
-                      bool update_pc = true ) override;
+                      bool             a_from_jacobian ) override;
 
     /** \brief Pointer back to the main WarpX class, used by DarwinLinearFieldOperator */
     [[nodiscard]] WarpX* GetWarpX () const { return m_WarpX; }
@@ -115,6 +114,26 @@ public:
                                      amrex::MultiFab& a_chi_yy_cc,
                                      amrex::MultiFab& a_chi_zz_cc ) const;
 
+    /**
+     * \brief Cell-centered masks of the embedded boundary for each Z
+     *  component: 1 where the face is masked by the EB update flags of B (not
+     *  an unknown of the solve), 0 elsewhere, read at the cell-centered index
+     *  (same index identification as ComputeScaledMassMatrixCC). All zero
+     *  without an embedded boundary.
+     */
+    void ComputeEBMaskCC ( amrex::MultiFab& a_mask_x_cc,
+                           amrex::MultiFab& a_mask_y_cc,
+                           amrex::MultiFab& a_mask_z_cc ) const;
+
+    /**
+     * \brief Domain mean of the (2 mu0/dt)-scaled row sums of the diagonal
+     *  mass-matrix blocks (see ComputeScaledMassMatrixCC), averaged over the
+     *  three blocks, computed in a single reduction without storing them.
+     *  With an embedded boundary, the mean only includes the points where E
+     *  is updated (outside the conductor).
+     */
+    [[nodiscard]] amrex::Real ComputeMeanScaledMassMatrix () const;
+
     void PrepareVelocitiesForCurrentDeposition ();
     void AccumulateCurrentAndMassMatrices ();
     void CalculateSourceVector ();
@@ -155,6 +174,12 @@ public:
      *  curl-free, so it does not change dA = curl(Z). `a_Z` must have 2 guard
      *  layers filled (with the periodic and PEC image values). No-op if
      *  implicit_evolve.graddiv_factor is zero.
+     *
+     *  The term is added on all valid points, including those masked by an
+     *  embedded boundary: the caller zeroes them afterwards (see ApplyEBtoZ).
+     *  The masked term is still exactly curl-free on the updated edges, since
+     *  the curl at an updated edge only reads updated faces (see apply() in
+     *  DarwinLinearFieldOperator), so it does not change dA there either.
      */
     void AddGradDivZTerm ( const ablastr::fields::VectorField& a_rhs,
                            const ablastr::fields::VectorField& a_Z,
@@ -183,6 +208,26 @@ public:
      *  zero mean).
      */
     void ProjectOutNullConstants ( const ablastr::fields::VectorField& a_field, int lev ) const;
+
+    /**
+     * \brief Zero a Z-staggered (i.e., B-staggered) vector field on the valid
+     *  points where the B update flags of the embedded boundary are off
+     *  (staircase approximation of the conductor). These points are not
+     *  unknowns of the linear solve: dA = curl(Z) on the updated edges, the
+     *  only place where it is used, never reads them. No-op without an
+     *  embedded boundary.
+     */
+    void ApplyEBtoZ ( const ablastr::fields::VectorField& a_field, int lev ) const;
+
+    /**
+     * \brief Zero a dA-staggered (i.e., E-staggered) vector field on the
+     *  valid points and the first `ng` guard layers where the E update flags
+     *  of the embedded boundary are off: the inductive E-field vanishes on
+     *  and inside the staircase conductor, and Ampere's law is only imposed on
+     *  the updated edges. No-op without an embedded boundary.
+     */
+    void ApplyEBtodA ( const ablastr::fields::VectorField& a_field, int lev,
+                       const amrex::IntVect& ng ) const;
 
     /** \brief Whether any field boundary is a conducting (PEC) wall */
     [[nodiscard]] bool HasPEC () const { return m_has_pec; }
@@ -258,7 +303,7 @@ private:
      *  exceed algo.particle_shape, which is used for the electrostatic part
      *  and is the default.
      */
-    int m_ms_particle_shape;
+    int m_magnetostatic_particle_shape;
 
     /**
      * \brief Choice of linear solver

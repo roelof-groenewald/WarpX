@@ -30,6 +30,7 @@
 #include "Initialization/ExternalField.H"
 #include "Initialization/DivCleaner/ProjectionDivCleaner.H"
 #include "Particles/MultiParticleContainer.H"
+#include "Particles/WarpXParticleContainer.H"
 #include "Utils/Logo/GetLogo.H"
 #include "Utils/Parser/ParserUtils.H"
 #include "Utils/TextMsg.H"
@@ -878,6 +879,16 @@ WarpX::InitData ()
     // (example: a box with 16 valid cells and 32 guard cells in z will not be considered valid)
     CheckGuardCells();
 
+#ifdef AMREX_USE_GPU
+    // Tiling launches many small kernels on GPU, which severely degrades performance.
+    // It is off by default on GPU, but can be turned on by accident.
+    WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
+        !WarpXParticleContainer::do_tiling,
+        "particles.do_tiling is turned on, but WarpX was compiled for GPU. "
+        "Tiling on GPU leads to very poor performance. "
+        "Please set particles.do_tiling = 0 (or remove it from the input file). ");
+#endif
+
     PrintMainPICparameters();
     if (m_implicit_solver) {
         m_implicit_solver->PrintParameters();
@@ -951,8 +962,8 @@ WarpX::InitData ()
         mypc->m_B_ext_particle_s != "none" || mypc->m_E_ext_particle_s != "none");
 
     const bool is_any_boundary_pml =(
-        (std::find(do_pml_Lo[0].begin(), do_pml_Lo[0].end(), true ) != do_pml_Lo[0].end()) ||
-        (std::find(do_pml_Hi[0].begin(), do_pml_Hi[0].end(), true ) != do_pml_Hi[0].end()));
+        (std::ranges::find(do_pml_Lo[0], true ) != do_pml_Lo[0].end()) ||
+        (std::ranges::find(do_pml_Hi[0], true ) != do_pml_Hi[0].end()));
 
     ::CheckKnownEMSolverIssues(
         electromagnetic_solver_id, current_deposition_algo,
@@ -1656,8 +1667,10 @@ void WarpX::InitializeEBGridData (int lev)
                 const amrex::BoxArray cba = amrex::convert(Efield_cp0.boxArray(), amrex::IntVect::TheCellVector());
                 const amrex::DistributionMapping& cdm = Efield_cp0.DistributionMap();
                 int const max_guard = guard_cells.ng_FieldSolver.max();
+                // The coarse patch has the resolution of level lev-1.
+                auto const* cp_eb_index_space = GetEBIndexSpace(lev-1);
                 auto const cp_eb_fact = amrex::makeEBFabFactory(
-                    cgeom, cba, cdm,
+                    cp_eb_index_space, cgeom, cba, cdm,
                     {max_guard, max_guard, max_guard}, amrex::EBSupport::full);
 
                 warpx::embedded_boundary::MarkUpdateCellsStairCase(
@@ -1711,13 +1724,17 @@ WarpX::LoadExternalFields (int const lev)
 
     // External grid fields
     if (m_p_ext_field_params->B_ext_grid_type == ExternalFieldType::parse_ext_grid_function) {
-        // Initialize Bfield_fp_external with external function
+        // Initialize Bfield_fp_external with external function.
+        // With the Darwin scheme, B is also set inside the embedded boundary:
+        // a perfect conductor keeps its initial B, and the particles in the
+        // cut cells next to the wall gather B from the faces in the conductor.
+        bool const use_eb_flags = (evolve_scheme != EvolveScheme::Semi_Implicit_Darwin);
         ComputeExternalFieldOnGridUsingParser(
             FieldType::Bfield_fp_external,
             m_p_ext_field_params->Bxfield_parser->compile<4>(),
             m_p_ext_field_params->Byfield_parser->compile<4>(),
             m_p_ext_field_params->Bzfield_parser->compile<4>(),
-            lev, PatchType::fine, m_eb_update_B_fp);
+            lev, PatchType::fine, m_eb_update_B_fp, use_eb_flags);
     }
     else if (m_p_ext_field_params->B_ext_grid_type == ExternalFieldType::read_from_file) {
 #if defined(WARPX_DIM_RZ)

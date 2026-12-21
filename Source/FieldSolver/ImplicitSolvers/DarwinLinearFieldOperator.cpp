@@ -8,6 +8,7 @@
  */
 #include "DarwinLinearFieldOperator.H"
 
+#include "EmbeddedBoundary/Enabled.H"
 #include "Fields.H"
 #include "SemiImplicitDarwin.H"
 #include "Utils/TextMsg.H"
@@ -58,13 +59,15 @@ void DarwinLinearFieldOperator::define ( const WarpXSolverVec& a_U,
     //    input, so curl(Z) must be valid that much further out again;
     //  - curl(Z) reads Z at i-1..i, so Z is needed one cell beyond that;
     //  - independently, the direct nabla^4 stencil reads Z at i-2..i+2.
-    // This is the same trick the hybrid-PIC solver uses to avoid communicating
-    // after its curl (see GuardCellManager).
     // With conducting (PEC) walls, chi curl(Z) is instead held over all the
     // guard cells of the mass matrices: the product there (from the guard-cell
     // mass-matrix deposits, which are not folded themselves) is folded back
     // into the domain at the walls by ApplyScaledMassMatrices(), which then
     // exchanges the guard cells of chi curl(Z) once more.
+    // With an embedded boundary, the bilaplacian is instead the chain
+    // curl(curl(curl(curl(Z)))) (see apply()): the last curl reads its input
+    // one cell out, and each of the three before it reads one more cell, so
+    // curl(Z) is needed 3 cells out.
     WarpX* const warpx_ptr = m_ops->GetWarpX();
     const ablastr::fields::VectorField SX =
         warpx_ptr->m_fields.get_alldirs(FieldType::MassMatrices_X, lev);
@@ -73,12 +76,12 @@ void DarwinLinearFieldOperator::define ( const WarpXSolverVec& a_U,
     const ablastr::fields::VectorField SZ =
         warpx_ptr->m_fields.get_alldirs(FieldType::MassMatrices_Z, lev);
     const amrex::IntVect mm_half_width = m_ops->MassMatricesStencilHalfWidth();
-    const amrex::IntVect chidA_ng = m_ops->HasPEC()
+    const amrex::IntVect chidA_ng    = m_ops->HasPEC()
         ? amrex::elemwiseMax(amrex::IntVect(1), SX[0]->nGrowVect())
         : amrex::IntVect(1);
-    const amrex::IntVect dA_ng    = chidA_ng + mm_half_width;
-    // (These are the scratch's own widths; Z's is always zero.)
-    const amrex::IntVect Z_ng     = amrex::elemwiseMax(amrex::IntVect(2), dA_ng + 1);
+    amrex::IntVect dA_ng             = chidA_ng + mm_half_width;
+    if (EB::enabled()) { dA_ng = amrex::elemwiseMax(dA_ng, amrex::IntVect(3)); }
+    const amrex::IntVect Zscratch_ng = amrex::elemwiseMax(amrex::IntVect(2), dA_ng + 1);
 
     m_lapZ_x.define(Zvec[lev][0]->boxArray(), Zvec[lev][0]->DistributionMap(),
                     Zvec[lev][0]->nComp(), Zvec[lev][0]->nGrowVect());
@@ -88,11 +91,11 @@ void DarwinLinearFieldOperator::define ( const WarpXSolverVec& a_U,
                     Zvec[lev][2]->nComp(), Zvec[lev][2]->nGrowVect());
 
     m_Zscratch_x.define(Zvec[lev][0]->boxArray(), Zvec[lev][0]->DistributionMap(),
-                        Zvec[lev][0]->nComp(), Z_ng);
+                        Zvec[lev][0]->nComp(), Zscratch_ng);
     m_Zscratch_y.define(Zvec[lev][1]->boxArray(), Zvec[lev][1]->DistributionMap(),
-                        Zvec[lev][1]->nComp(), Z_ng);
+                        Zvec[lev][1]->nComp(), Zscratch_ng);
     m_Zscratch_z.define(Zvec[lev][2]->boxArray(), Zvec[lev][2]->DistributionMap(),
-                        Zvec[lev][2]->nComp(), Z_ng);
+                        Zvec[lev][2]->nComp(), Zscratch_ng);
 
     // curl(Z) and chi curl(Z) live on the E/A/J staggering
     const ablastr::fields::VectorField Efield =
@@ -105,10 +108,18 @@ void DarwinLinearFieldOperator::define ( const WarpXSolverVec& a_U,
     m_chidA_y.define(Efield[1]->boxArray(), Efield[1]->DistributionMap(), 1, chidA_ng);
     m_chidA_z.define(Efield[2]->boxArray(), Efield[2]->DistributionMap(), 1, chidA_ng);
 
+    if (EB::enabled()) {
+        m_dB_x.define(Zvec[lev][0]->boxArray(), Zvec[lev][0]->DistributionMap(), 1, 2);
+        m_dB_y.define(Zvec[lev][1]->boxArray(), Zvec[lev][1]->DistributionMap(), 1, 2);
+        m_dB_z.define(Zvec[lev][2]->boxArray(), Zvec[lev][2]->DistributionMap(), 1, 2);
+        m_curldB_x.define(Efield[0]->boxArray(), Efield[0]->DistributionMap(), 1, 1);
+        m_curldB_y.define(Efield[1]->boxArray(), Efield[1]->DistributionMap(), 1, 1);
+        m_curldB_z.define(Efield[2]->boxArray(), Efield[2]->DistributionMap(), 1, 1);
+    }
+
     // ApplyMassMatrices() only fills as many guard cells of its output as the
-    // mass matrices themselves hold valid data for (they are summed out into
-    // their guard region by SumBoundaryJ), so those have to cover the one cell
-    // that the final curl reads.
+    // mass matrices themselves hold valid data for, so those have to cover
+    // the one cell that the final curl reads.
     WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
         SX[0]->nGrowVect().allGE(chidA_ng) &&
         SY[1]->nGrowVect().allGE(chidA_ng) &&
@@ -196,9 +207,14 @@ void DarwinLinearFieldOperator::apply ( WarpXSolverVec& a_Ax, const WarpXSolverV
 
     // Evaluation of the (single) 4th-order field equation:
     // bilaplacian(Z), discretized directly in a single pass over Z.
-    warpx_ptr->get_pointer_fdtd_solver_fp(lev)->ComputeVectorBiLaplacian(
-        rhs_vec[lev], Zscratch, warpx_ptr->GetEBUpdateBFlag_fp()[lev], lev
-    );
+    // With an embedded boundary, it is evaluated below from curl(Z) instead.
+    if (EB::enabled()) {
+        for (int ii = 0; ii < 3; ii++) { rhs_vec[lev][ii]->setVal(0.0); }
+    } else {
+        warpx_ptr->get_pointer_fdtd_solver_fp(lev)->ComputeVectorBiLaplacian(
+            rhs_vec[lev], Zscratch, warpx_ptr->GetEBUpdateBFlag_fp()[lev], lev
+        );
+    }
 
     // Constrain the curl-free modes of Z, which the curl(chi curl(Z)) term
     // below annihilates, with the grad-div penalty term (no-op unless enabled)
@@ -228,6 +244,40 @@ void DarwinLinearFieldOperator::apply ( WarpXSolverVec& a_Ax, const WarpXSolverV
 
     m_ops->ApplyScaledMassMatrices(chidA, dA);
 
+    // With an embedded boundary, the operator is the projection of Ampere's
+    // law onto the inductive fields dA = P_E curl(Z) that the solve can
+    // represent, where P_E zeroes the edges masked by the E update flags
+    // (ComputeCurlB above applies it). With G = P_E curl, the operator is
+    //     G^T (curl(curl(G Z)) + chi G Z),   G^T = curl P_E,
+    // and the source is G^T (2 mu_0 J - 2 curl(B)) (see CalculateSourceVector).
+    // The electric field the particles gather is then -G Z / dt, the change of
+    // B is curl(G Z) (as in EvolveB), and the work of that field on the
+    // particle current equals the change of the magnetic energy: the step
+    // conserves energy at the wall as in the periodic case. Away from the
+    // wall, G^T curl(curl(G Z)) is the bilaplacian of Z (up to the
+    // curl-free part, constrained by the grad-div term above). The masked
+    // values of Z never enter: all 4 edges of a masked face are masked.
+    if (EB::enabled()) {
+        ablastr::fields::VectorField dB = {&m_dB_x, &m_dB_y, &m_dB_z};
+        ablastr::fields::VectorField curldB = {&m_curldB_x, &m_curldB_y, &m_curldB_z};
+
+        // Ampere's law is only imposed on the updated edges
+        m_ops->ApplyEBtodA(chidA[lev], lev, m_chidA_x.nGrowVect());
+
+        // curl(dA), out to the two cells that the next two curls read
+        warpx_ptr->get_pointer_fdtd_solver_fp(lev)->ComputeCurlA(
+            dB, dA[lev], warpx_ptr->GetEBUpdateBFlag_fp()[lev], lev, amrex::IntVect(2)
+        );
+        // P_E curl(curl(dA)), out to the cell that the final curl reads
+        warpx_ptr->get_pointer_fdtd_solver_fp(lev)->ComputeCurlB(
+            curldB, dB, warpx_ptr->GetEBUpdateEFlag_fp()[lev], lev, amrex::IntVect(1)
+        );
+        for (int ii = 0; ii < 3; ii++)
+        {
+            amrex::MultiFab::Add(*chidA[lev][ii], *curldB[ii], 0, 0, ncomps, 1);
+        }
+    }
+
     // Reuse lapZ as a temporary storage location for curl(chi curl(Z))
     warpx_ptr->get_pointer_fdtd_solver_fp(lev)->ComputeCurlA(
         lapZ, chidA[lev], warpx_ptr->GetEBUpdateBFlag_fp()[lev], lev
@@ -255,6 +305,10 @@ void DarwinLinearFieldOperator::apply ( WarpXSolverVec& a_Ax, const WarpXSolverV
     // zeroing is performed). Also remove the (roundoff-level) component of
     // the output along the constant null vectors of the operator, so that the
     // Krylov space stays orthogonal to them, as the source is.
+    // Also zero the operator output at the masked points of the embedded
+    // boundary, which are not unknowns. The masked curls above already give
+    // zero there, except for the grad-div term, which is not masked.
     m_ops->ApplyPECtoZ(rhs_vec[lev], lev, amrex::IntVect(0));
+    m_ops->ApplyEBtoZ(rhs_vec[lev], lev);
     m_ops->ProjectOutNullConstants(rhs_vec[lev], lev);
 }

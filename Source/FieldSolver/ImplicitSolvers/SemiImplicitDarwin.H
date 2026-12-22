@@ -321,6 +321,8 @@ private:
     int m_linsol_restart_length = 30;
     amrex::Real m_linsol_atol = 0.;
     amrex::Real m_linsol_rtol = 1.0e-4;
+    //! Use BatchedGMRES instead of amrex::GMRES (amrex_gmres.batched)
+    bool m_linsol_batched = false;
 
     /**
      * \brief Preconditioner for the GMRES solve (amrex_gmres.pc_type; off by

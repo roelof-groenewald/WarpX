@@ -83,6 +83,21 @@ public:
 
     [[nodiscard]] RT dotProduct( const WarpXSolverVec&  a_X ) const;
 
+    /**
+     * \brief Dot products of this vector with a_X[0], ..., a_X[a_n-1]. Same
+     *  as a_n calls of dotProduct() up to roundoff, but with several vectors
+     *  per kernel and a single MPI reduction.
+     */
+    [[nodiscard]] amrex::Vector<RT> dotProducts ( const amrex::Vector<WarpXSolverVec>& a_X,
+                                                  int a_n ) const;
+
+    /**
+     * \brief Y += a_a[0]*a_X[0] + ... + a_a[a_n-1]*a_X[a_n-1], with several
+     *  vectors per kernel. None of the a_X may be this vector.
+     */
+    void incrementAll ( const amrex::Vector<WarpXSolverVec>& a_X, int a_n,
+                        const amrex::Vector<RT>& a_a );
+
     void Copy ( warpx::fields::FieldType  a_array_type,
                 warpx::fields::FieldType  a_scalar_type = warpx::fields::FieldType::None,
                 bool allow_type_mismatch = false);
@@ -329,6 +344,9 @@ public:
     [[nodiscard]] inline static const auto& getDOFsObject () { return m_dofs; }
 
 private:
+
+    //! The MultiFabs of this vector: 3 per level for the array, 1 for the scalar
+    [[nodiscard]] amrex::Vector<amrex::MultiFab*> allMultiFabs () const;
 
     bool m_is_defined = false;
 

@@ -7,6 +7,13 @@
 #include "FieldSolver/ImplicitSolvers/WarpXSolverVec.H"
 #include "WarpX.H"
 
+#include <AMReX_MFIter.H>
+#include <AMReX_ParallelReduce.H>
+#include <AMReX_Reduce.H>
+
+#include <algorithm>
+#include <memory>
+
 using warpx::fields::FieldType;
 std::unique_ptr<WarpXSolverDOF> WarpXSolverVec::m_dofs = nullptr;
 
@@ -266,4 +273,165 @@ void WarpXSolverVec::copyTo ( amrex::Real* const a_arr) const
     }
     amrex::ParallelAllReduce::Sum(result, amrex::ParallelContext::CommunicatorSub());
     return result;
+}
+
+amrex::Vector<amrex::MultiFab*> WarpXSolverVec::allMultiFabs () const
+{
+    amrex::Vector<amrex::MultiFab*> mfs;
+    for (int lev = 0; lev < m_num_amr_levels; ++lev) {
+        if (m_array_type != FieldType::None) {
+            for (int n = 0; n < 3; ++n) { mfs.push_back(m_array_vec[lev][n]); }
+        }
+        if (m_scalar_type != FieldType::None) { mfs.push_back(m_scalar_vec[lev]); }
+    }
+    return mfs;
+}
+
+namespace
+{
+    // Number of vectors that one kernel of dotProducts() and incrementAll() handles
+    constexpr int batch_size = 8;
+
+    // Loop without the device synchronization at the end of each MFIter loop,
+    // which the callers do once for all of their loops instead
+    amrex::MFItInfo noSyncInfo ()
+    {
+        amrex::MFItInfo info;
+        info.DisableDeviceSync();
+        if (amrex::TilingIfNotGPU()) { info.EnableTiling(); }
+        return info;
+    }
+
+    // Data pointers of field a_c of the vectors a_first, ..., a_first+batch_size-1
+    // on one box. All vectors have the same layout and no guard cells, so one
+    // offset is valid for all of them. Beyond the last vector, that one is repeated.
+    amrex::GpuArray<amrex::Real const*, batch_size>
+    batchPointers (const amrex::Vector<amrex::Vector<amrex::MultiFab*>>& a_X,
+                   int a_first, int a_c, const amrex::MFIter& a_mfi)
+    {
+        amrex::GpuArray<amrex::Real const*, batch_size> p{};
+        const int last = static_cast<int>(a_X.size()) - 1;
+        for (int m = 0; m < batch_size; ++m) {
+            p[m] = (*a_X[std::min(a_first+m, last)][a_c])[a_mfi].dataPtr();
+        }
+        return p;
+    }
+}
+
+amrex::Vector<amrex::Real>
+WarpXSolverVec::dotProducts ( const amrex::Vector<WarpXSolverVec>& a_X, const int a_n ) const
+{
+    BL_PROFILE("WarpXSolverVec::dotProducts()");
+    using namespace amrex;
+
+    if (a_n <= 0) { return {}; }
+
+    Vector<Vector<MultiFab*>> X;
+    for (int m = 0; m < a_n; ++m) {
+        assertIsDefined( a_X[m] );
+        assertSameType( a_X[m] );
+        X.push_back(a_X[m].allMultiFabs());
+    }
+    const Vector<MultiFab*> Y = allMultiFabs();
+    // points shared by several boxes count once
+    Vector<const iMultiFab*> masks;
+    for (int lev = 0; lev < m_num_amr_levels; ++lev) {
+        if (m_array_type != FieldType::None) {
+            for (int n = 0; n < 3; ++n) {
+                masks.push_back(m_WarpX->getFieldDotMaskPointer(m_array_type, lev, ablastr::fields::Direction{n}));
+            }
+        }
+        if (m_scalar_type != FieldType::None) {
+            masks.push_back(m_WarpX->getFieldDotMaskPointer(m_scalar_type, lev, ablastr::fields::Direction{0}));
+        }
+    }
+
+    using Ops = ReduceOps<ReduceOpSum, ReduceOpSum, ReduceOpSum, ReduceOpSum,
+                          ReduceOpSum, ReduceOpSum, ReduceOpSum, ReduceOpSum>;
+    using Data = ReduceData<Real, Real, Real, Real, Real, Real, Real, Real>;
+    using Tuple = typename Data::Type;
+    static_assert(GpuTupleSize<Tuple>::value == batch_size);
+    struct Batch { Ops ops; Data data{ops}; };
+
+    // Launch the kernels of all batches before waiting for the first result
+    const MFItInfo info = noSyncInfo();
+    Vector<std::unique_ptr<Batch>> batches;
+    for (int first = 0; first < a_n; first += batch_size) {
+        batches.push_back(std::make_unique<Batch>());
+        Batch& batch = *batches.back();
+        for (int c = 0; c < static_cast<int>(Y.size()); ++c) {
+#ifdef AMREX_USE_OMP
+#pragma omp parallel if (Gpu::notInLaunchRegion())
+#endif
+            for (MFIter mfi(*Y[c], info); mfi.isValid(); ++mfi) {
+                Array4<Real const> const& y = Y[c]->const_array(mfi);
+                Array4<int const> const& mask = masks[c]->const_array(mfi);
+                Real const* const AMREX_RESTRICT py = y.dataPtr();
+                auto const p = batchPointers(X, first, c, mfi);
+                batch.ops.eval(mfi.tilebox(), batch.data,
+                [=] AMREX_GPU_DEVICE (int i, int j, int k) -> Tuple
+                {
+                    const Long o = y.ptr(i,j,k) - py;
+                    const Real w = mask(i,j,k) ? py[o] : Real(0.0);
+                    return {w*p[0][o], w*p[1][o], w*p[2][o], w*p[3][o],
+                            w*p[4][o], w*p[5][o], w*p[6][o], w*p[7][o]};
+                });
+            }
+        }
+    }
+    Gpu::streamSynchronizeAll();
+
+    Vector<Real> result;
+    for (auto& batch : batches) {
+        const Tuple r = batch->data.value(batch->ops);
+        const GpuArray<Real, batch_size> v{
+            amrex::get<0>(r), amrex::get<1>(r), amrex::get<2>(r), amrex::get<3>(r),
+            amrex::get<4>(r), amrex::get<5>(r), amrex::get<6>(r), amrex::get<7>(r)};
+        for (int m = 0; m < batch_size && static_cast<int>(result.size()) < a_n; ++m) {
+            result.push_back(v[m]);
+        }
+    }
+    ParallelAllReduce::Sum(result.data(), a_n, ParallelContext::CommunicatorSub());
+    return result;
+}
+
+void WarpXSolverVec::incrementAll ( const amrex::Vector<WarpXSolverVec>& a_X, const int a_n,
+                                    const amrex::Vector<amrex::Real>& a_a )
+{
+    BL_PROFILE("WarpXSolverVec::incrementAll()");
+    using namespace amrex;
+
+    if (a_n <= 0) { return; }
+
+    Vector<Vector<MultiFab*>> X;
+    for (int m = 0; m < a_n; ++m) {
+        assertIsDefined( a_X[m] );
+        assertSameType( a_X[m] );
+        X.push_back(a_X[m].allMultiFabs());
+    }
+    const Vector<MultiFab*> Y = allMultiFabs();
+
+    // Successive batches update the same box on the same GPU stream, i.e. in order
+    const MFItInfo info = noSyncInfo();
+    for (int first = 0; first < a_n; first += batch_size) {
+        GpuArray<Real, batch_size> a{}; // zero beyond the last vector
+        for (int m = 0; m < batch_size && first+m < a_n; ++m) { a[m] = a_a[first+m]; }
+        for (int c = 0; c < static_cast<int>(Y.size()); ++c) {
+#ifdef AMREX_USE_OMP
+#pragma omp parallel if (Gpu::notInLaunchRegion())
+#endif
+            for (MFIter mfi(*Y[c], info); mfi.isValid(); ++mfi) {
+                Array4<Real> const& y = Y[c]->array(mfi);
+                Real* const AMREX_RESTRICT py = y.dataPtr();
+                auto const p = batchPointers(X, first, c, mfi);
+                ParallelFor(mfi.tilebox(), [=] AMREX_GPU_DEVICE (int i, int j, int k)
+                {
+                    const Long o = y.ptr(i,j,k) - py;
+                    py[o] += a[0]*p[0][o] + a[1]*p[1][o] + a[2]*p[2][o] + a[3]*p[3][o]
+                           + a[4]*p[4][o] + a[5]*p[5][o] + a[6]*p[6][o] + a[7]*p[7][o];
+                });
+            }
+        }
+    }
+    Gpu::streamSynchronizeAll();
 }

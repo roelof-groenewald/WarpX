@@ -11,6 +11,7 @@
 
 #include "EmbeddedBoundary/Enabled.H"
 #include "Fields.H"
+#include "MultiCoefABecLaplacian.H"
 #include "Utils/TextMsg.H"
 #include "Preconditioner.H"
 
@@ -74,6 +75,10 @@
  *  faces make the Poisson solve singular in the plasma region, so it gets a
  *  small acoef there. The result is zeroed on the masked faces (see
  *  SemiImplicitDarwin::ApplyEBtoZ).
+ *
+ *  With combined = 1, the solves for the three components are done as one
+ *  three-component solve (see MultiCoefABecLaplacian). The result is the same,
+ *  with a third of the guard-cell exchanges and kernels.
  *
  *  The MLMG solves run a fixed number of V-cycles (max_iter) so the
  *  preconditioner is a fixed linear operator across a GMRES solve.
@@ -154,6 +159,13 @@ class DarwinMLMGPC : public Preconditioner<T,Ops>
         RT m_tau_factor = RT(1.0);
         bool m_agglomeration = true;
         bool m_consolidation = true;
+        bool m_combined = false;
+
+        // Smoothing sweeps before and after the coarse-level correction, and
+        // on the coarsest level
+        int m_pre_smooth = 2;
+        int m_post_smooth = 2;
+        int m_final_smooth = 8;
 
         int m_max_iter = 2;
         int m_max_coarsening_level = 30;
@@ -200,7 +212,8 @@ class DarwinMLMGPC : public Preconditioner<T,Ops>
         amrex::Array<amrex::MultiFab, AMREX_SPACEDIM> m_eb_bcoef[3];
 
         /**
-         * \brief Cell-centered scratch shared by the per-component solves:
+         * \brief Cell-centered scratch shared by the per-component solves
+         *  (or with all three components, for the combined solves):
          *  RHS, intermediate (Poisson) solution, and final (Helmholtz)
          *  solution. The final solution carries one guard layer for the map
          *  back to the B-staggering (the top node plane in the nodal
@@ -213,6 +226,20 @@ class DarwinMLMGPC : public Preconditioner<T,Ops>
         std::unique_ptr<amrex::MLABecLaplacian> m_helmholtz[3];
         std::unique_ptr<amrex::MLMG> m_poisson_mg[3];
         std::unique_ptr<amrex::MLMG> m_helmholtz_mg[3];
+
+        // The same for all three components together
+        std::unique_ptr<MultiCoefABecLaplacian> m_poisson_all;
+        std::unique_ptr<MultiCoefABecLaplacian> m_helmholtz_all;
+        std::unique_ptr<amrex::MLMG> m_poisson_all_mg;
+        std::unique_ptr<amrex::MLMG> m_helmholtz_all_mg;
+
+        void setupMLMG (amrex::MLMG& a_mg) const;
+
+        //! Set the coefficients of both kinds of operators for one component
+        void setCoeffs (amrex::MLABecLaplacian* a_op, MultiCoefABecLaplacian* a_op_all, int a_comp,
+                        const amrex::MultiFab& a_acoef);
+        void setCoeffs (amrex::MLABecLaplacian* a_op, MultiCoefABecLaplacian* a_op_all, int a_comp,
+                        const amrex::Array<amrex::MultiFab const*, AMREX_SPACEDIM>& a_bcoef);
 
         /**
          * \brief Read parameters
@@ -238,6 +265,9 @@ void DarwinMLMGPC<T,Ops>::printParameters () const
     Print() << pc_name << " agglomeration:        " << m_agglomeration << "\n";
     Print() << pc_name << " consolidation:        " << m_consolidation << "\n";
     Print() << pc_name << " max_coarsening_level: " << m_max_coarsening_level << "\n";
+    Print() << pc_name << " combined components:  " << m_combined << "\n";
+    Print() << pc_name << " smoothing sweeps:     " << m_pre_smooth << " pre, " << m_post_smooth
+            << " post, " << m_final_smooth << " on the coarsest level\n";
     Print() << pc_name << " absolute tolerance:   " << m_atol << "\n";
     Print() << pc_name << " relative tolerance:   " << m_rtol << "\n";
 }
@@ -254,8 +284,44 @@ void DarwinMLMGPC<T,Ops>::readParameters ()
     pp.query("agglomeration", m_agglomeration);
     pp.query("consolidation", m_consolidation);
     pp.query("max_coarsening_level", m_max_coarsening_level);
+    pp.query("combined", m_combined);
+    pp.query("pre_smooth", m_pre_smooth);
+    pp.query("post_smooth", m_post_smooth);
+    pp.query("final_smooth", m_final_smooth);
     pp.query("absolute_tolerance", m_atol);
     pp.query("relative_tolerance", m_rtol);
+}
+
+template <class T, class Ops>
+void DarwinMLMGPC<T,Ops>::setupMLMG (amrex::MLMG& a_mg) const
+{
+    a_mg.setFixedIter(m_max_iter);
+    // A Krylov bottom solver stops on a tolerance, making the preconditioner
+    // nonlinear; smoothing keeps it a fixed linear operator, as GMRES requires.
+    a_mg.setBottomSolver(amrex::BottomSolver::smoother);
+    a_mg.setPreSmooth(m_pre_smooth);
+    a_mg.setPostSmooth(m_post_smooth);
+    a_mg.setFinalSmooth(m_final_smooth);
+    a_mg.setVerbose(static_cast<int>(m_verbose));
+    a_mg.setBottomVerbose(static_cast<int>(m_bottom_verbose));
+    a_mg.setNoGpuSync(true);
+}
+
+template <class T, class Ops>
+void DarwinMLMGPC<T,Ops>::setCoeffs (amrex::MLABecLaplacian* a_op, MultiCoefABecLaplacian* a_op_all,
+                                     int a_comp, const amrex::MultiFab& a_acoef)
+{
+    if (m_combined) { a_op_all->setCompACoeffs(a_comp, a_acoef); }
+    else            { a_op->setACoeffs(0, a_acoef); }
+}
+
+template <class T, class Ops>
+void DarwinMLMGPC<T,Ops>::setCoeffs (amrex::MLABecLaplacian* a_op, MultiCoefABecLaplacian* a_op_all,
+                                     int a_comp,
+                                     const amrex::Array<amrex::MultiFab const*, AMREX_SPACEDIM>& a_bcoef)
+{
+    if (m_combined) { a_op_all->setCompBCoeffs(a_comp, a_bcoef); }
+    else            { a_op->setBCoeffs(0, a_bcoef); }
 }
 
 template <class T, class Ops>
@@ -294,12 +360,17 @@ void DarwinMLMGPC<T,Ops>::Define ( const T& a_U,
     m_info->setMaxCoarseningLevel(m_max_coarsening_level);
 
     m_has_eb = EB::enabled();
+    WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
+        !m_combined || m_has_eb || m_chi_pairing == 3,
+        "pc_darwin_mlmg.combined = 1 needs an embedded boundary or chi_pairing = 3: "
+        "otherwise the first solve has no a coefficient, and can be singular");
 
     // The Darwin solver supports periodic boundaries and conducting (PEC)
     // walls (see SemiImplicitDarwin::Define()). At a wall, the component of Z
     // that is nodal in the wall-normal direction is the wall-normal one (odd
     // image symmetry, Dirichlet) and the others are tangential (even image
     // symmetry, Neumann), so the boundary conditions differ per component.
+    Vector<Array<LinOpBCType, AMREX_SPACEDIM>> all_bc_lo, all_bc_hi;
     for (int comp = 0; comp < 3; ++comp) {
         const IntVect z_nodal = u_mfarrvec[0][comp]->ixType().toIntVect();
         Array<LinOpBCType, AMREX_SPACEDIM> bc_lo, bc_hi;
@@ -315,6 +386,10 @@ void DarwinMLMGPC<T,Ops>::Define ( const T& a_U,
                 bc_hi[idim] = bc_lo[idim];
             }
         }
+
+        all_bc_lo.push_back(bc_lo);
+        all_bc_hi.push_back(bc_hi);
+        if (m_combined) { continue; }
 
         m_poisson[comp] = std::make_unique<MLABecLaplacian>(
             Vector<Geometry>{m_geom}, Vector<BoxArray>{m_grids},
@@ -339,14 +414,21 @@ void DarwinMLMGPC<T,Ops>::Define ( const T& a_U,
         m_poisson_mg[comp] = std::make_unique<MLMG>(*m_poisson[comp]);
         m_helmholtz_mg[comp] = std::make_unique<MLMG>(*m_helmholtz[comp]);
         for (auto* mg : {m_poisson_mg[comp].get(), m_helmholtz_mg[comp].get()}) {
-            mg->setFixedIter(m_max_iter);
-            // A Krylov bottom solver stops on a tolerance, making the preconditioner
-            // nonlinear; smoothing keeps it a fixed linear operator, as GMRES requires.
-            mg->setBottomSolver(BottomSolver::smoother);
-            mg->setVerbose(static_cast<int>(m_verbose));
-            mg->setBottomVerbose(static_cast<int>(m_bottom_verbose));
-            mg->setNoGpuSync(true);
+            setupMLMG(*mg);
         }
+    }
+
+    if (m_combined) {
+        for (auto* op : {&m_poisson_all, &m_helmholtz_all}) {
+            *op = std::make_unique<MultiCoefABecLaplacian>(m_geom, m_grids, m_dmap, *m_info, 3);
+            (*op)->setDomainBC(all_bc_lo, all_bc_hi);
+            (*op)->setLevelBC(0, nullptr);
+            (*op)->setBCoeffs(0, RT(1.0));
+        }
+        m_poisson_all_mg = std::make_unique<MLMG>(*m_poisson_all);
+        m_helmholtz_all_mg = std::make_unique<MLMG>(*m_helmholtz_all);
+        setupMLMG(*m_poisson_all_mg);
+        setupMLMG(*m_helmholtz_all_mg);
     }
 
     for (auto& chi_cc : m_chi_cc) {
@@ -363,9 +445,10 @@ void DarwinMLMGPC<T,Ops>::Define ( const T& a_U,
             }
         }
     }
-    m_rhs_cc.define(m_grids, m_dmap, 1, 0);
-    m_mid_cc.define(m_grids, m_dmap, 1, 0);
-    m_sol_cc.define(m_grids, m_dmap, 1, 1);
+    const int ncomp = m_combined ? 3 : 1;
+    m_rhs_cc.define(m_grids, m_dmap, ncomp, 0);
+    m_mid_cc.define(m_grids, m_dmap, ncomp, 0);
+    m_sol_cc.define(m_grids, m_dmap, ncomp, 1);
 
     m_is_defined = true;
 }
@@ -424,11 +507,11 @@ void DarwinMLMGPC<T,Ops>::Update ()
         if (!m_eb_coefs_set) {
             ComputeEBCoefficients();
             for (int comp = 0; comp < 3; ++comp) {
-                m_poisson[comp]->setACoeffs(0, m_eb_poisson_acoef_cc[comp]);
+                setCoeffs(m_poisson[comp].get(), m_poisson_all.get(), comp, m_eb_poisson_acoef_cc[comp]);
                 const amrex::Array<amrex::MultiFab const*, AMREX_SPACEDIM> bcoef =
                     amrex::GetArrOfConstPtrs(m_eb_bcoef[comp]);
-                m_poisson[comp]->setBCoeffs(0, bcoef);
-                m_helmholtz[comp]->setBCoeffs(0, bcoef);
+                setCoeffs(m_poisson[comp].get(), m_poisson_all.get(), comp, bcoef);
+                setCoeffs(m_helmholtz[comp].get(), m_helmholtz_all.get(), comp, bcoef);
             }
             m_eb_coefs_set = true;
         }
@@ -437,7 +520,7 @@ void DarwinMLMGPC<T,Ops>::Update ()
         }
     }
     for (int comp = 0; comp < 3; ++comp) {
-        m_helmholtz[comp]->setACoeffs(0, m_chi_cc[comp]);
+        setCoeffs(m_helmholtz[comp].get(), m_helmholtz_all.get(), comp, m_chi_cc[comp]);
     }
 
     if (m_verbose) {
@@ -473,33 +556,40 @@ void DarwinMLMGPC<T,Ops>::Apply (T& a_x, const T& a_b)
     const auto& x_mfarrvec = a_x.getArrayVec();
     const int lev = 0;
 
-    for (int comp = 0; comp < 3; ++comp) {
+    // One solve per component, or one for all of them
+    const int nsolve = m_combined ? 1 : 3;
+    const int ncomp = m_combined ? 3 : 1;
+    for (int isolve = 0; isolve < nsolve; ++isolve) {
 
         // Collocate the B-staggered RHS component onto the cell-centered
         // grid by index identification (node i -> cell i; identity for a
         // fully cell-centered component). The dropped top plane in the nodal
         // dimension is the duplicate periodic image, so no information is
         // lost.
+        for (int n = 0; n < ncomp; ++n) {
 #ifdef AMREX_USE_OMP
 #pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
 #endif
-        for (MFIter mfi(m_rhs_cc, TilingIfNotGPU()); mfi.isValid(); ++mfi)
-        {
-            const Box& tbx = mfi.tilebox();
-            Array4<Real> const& rc = m_rhs_cc.array(mfi);
-            Array4<const Real> const& bs = b_mfarrvec[lev][comp]->const_array(mfi);
-            ParallelFor(tbx, [=] AMREX_GPU_DEVICE (int i, int j, int k)
+            for (MFIter mfi(m_rhs_cc, TilingIfNotGPU()); mfi.isValid(); ++mfi)
             {
-                rc(i,j,k) = bs(i,j,k);
-            });
+                const Box& tbx = mfi.tilebox();
+                Array4<Real> const& rc = m_rhs_cc.array(mfi, n);
+                Array4<const Real> const& bs = b_mfarrvec[lev][isolve+n]->const_array(mfi);
+                ParallelFor(tbx, [=] AMREX_GPU_DEVICE (int i, int j, int k)
+                {
+                    rc(i,j,k) = bs(i,j,k);
+                });
+            }
         }
 
         // The two factored solves: Poisson then Helmholtz. Fixed V-cycle
-        // count (setFixedIter in Define) keeps this a fixed linear operator.
+        // count (setFixedIter in setupMLMG) keeps this a fixed linear operator.
+        MLMG& poisson_mg = m_combined ? *m_poisson_all_mg : *m_poisson_mg[isolve];
+        MLMG& helmholtz_mg = m_combined ? *m_helmholtz_all_mg : *m_helmholtz_mg[isolve];
         m_mid_cc.setVal(0.0);
-        m_poisson_mg[comp]->solve({&m_mid_cc}, {&m_rhs_cc}, m_rtol, m_atol);
+        poisson_mg.solve({&m_mid_cc}, {&m_rhs_cc}, m_rtol, m_atol);
         m_sol_cc.setVal(0.0);
-        m_helmholtz_mg[comp]->solve({&m_sol_cc}, {&m_mid_cc}, m_rtol, m_atol);
+        helmholtz_mg.solve({&m_sol_cc}, {&m_mid_cc}, m_rtol, m_atol);
 
         // Map back to the B-staggering (cell i -> node i). Only the top node
         // plane in the nodal dimension reads a guard cell: the periodic
@@ -507,18 +597,20 @@ void DarwinMLMGPC<T,Ops>::Apply (T& a_x, const T& a_b)
         // plane lies on a PEC wall and is zeroed by the projection below.
         m_sol_cc.FillBoundary(m_geom.periodicity());
 
+        for (int n = 0; n < ncomp; ++n) {
 #ifdef AMREX_USE_OMP
 #pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
 #endif
-        for (MFIter mfi(*x_mfarrvec[lev][comp], TilingIfNotGPU()); mfi.isValid(); ++mfi)
-        {
-            const Box& tbx = mfi.tilebox();
-            Array4<Real> const& xs = x_mfarrvec[lev][comp]->array(mfi);
-            Array4<const Real> const& sc = m_sol_cc.const_array(mfi);
-            ParallelFor(tbx, [=] AMREX_GPU_DEVICE (int i, int j, int k)
+            for (MFIter mfi(*x_mfarrvec[lev][isolve+n], TilingIfNotGPU()); mfi.isValid(); ++mfi)
             {
-                xs(i,j,k) = sc(i,j,k);
-            });
+                const Box& tbx = mfi.tilebox();
+                Array4<Real> const& xs = x_mfarrvec[lev][isolve+n]->array(mfi);
+                Array4<const Real> const& sc = m_sol_cc.const_array(mfi, n);
+                ParallelFor(tbx, [=] AMREX_GPU_DEVICE (int i, int j, int k)
+                {
+                    xs(i,j,k) = sc(i,j,k);
+                });
+            }
         }
     }
 
@@ -685,7 +777,7 @@ void DarwinMLMGPC<T,Ops>::UpdateDirectionalCoefficients ()
                 });
             }
         }
-        m_helmholtz[comp]->setBCoeffs(0, amrex::GetArrOfConstPtrs(bcoef));
+        setCoeffs(m_helmholtz[comp].get(), m_helmholtz_all.get(), comp, amrex::GetArrOfConstPtrs(bcoef));
 
         // First solve: tau, plus the penalty on the masked faces. Second solve: no plasma
         // response in acoef, only the penalty and the regularization of its
@@ -694,12 +786,13 @@ void DarwinMLMGPC<T,Ops>::UpdateDirectionalCoefficients ()
         acoef.setVal(tau);
         if (m_has_eb) {
             MultiFab::Add(acoef, m_eb_penalty_cc[comp], 0, 0, 1, 0);
-            m_poisson[comp]->setBCoeffs(0, amrex::GetArrOfConstPtrs(m_eb_bcoef[comp]));
+            setCoeffs(m_poisson[comp].get(), m_poisson_all.get(), comp,
+                      amrex::GetArrOfConstPtrs(m_eb_bcoef[comp]));
         }
-        m_poisson[comp]->setACoeffs(0, acoef);
+        setCoeffs(m_poisson[comp].get(), m_poisson_all.get(), comp, acoef);
         acoef.setVal(reg);
         if (m_has_eb) { MultiFab::Add(acoef, m_eb_penalty_cc[comp], 0, 0, 1, 0); }
-        m_helmholtz[comp]->setACoeffs(0, acoef);
+        setCoeffs(m_helmholtz[comp].get(), m_helmholtz_all.get(), comp, acoef);
     }
 }
 

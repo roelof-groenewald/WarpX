@@ -138,6 +138,12 @@ class DarwinMLMGPC : public Preconditioner<T,Ops>
          */
         void ComputeEBCoefficients ();
 
+        /**
+         * \brief Set the coefficients of both solves for the directional
+         *  preconditioner (chi_pairing = 3) from chi_xx, chi_yy, chi_zz
+         */
+        void UpdateDirectionalCoefficients ();
+
     protected:
 
         bool m_is_defined = false;
@@ -145,6 +151,7 @@ class DarwinMLMGPC : public Preconditioner<T,Ops>
         bool m_verbose = false;
         bool m_bottom_verbose = false;
         int m_chi_pairing = 0;
+        RT m_tau_factor = RT(1.0);
         bool m_agglomeration = true;
         bool m_consolidation = true;
 
@@ -224,6 +231,9 @@ void DarwinMLMGPC<T,Ops>::printParameters () const
     Print() << pc_name << " verbose:              " << (m_verbose?"true":"false") << "\n";
     Print() << pc_name << " bottom verbose:       " << (m_bottom_verbose?"true":"false") << "\n";
     Print() << pc_name << " chi pairing (test):   " << m_chi_pairing << "\n";
+    if (m_chi_pairing == 3) {
+        Print() << pc_name << " tau factor:           " << m_tau_factor << "\n";
+    }
     Print() << pc_name << " max iter (V-cycles):  " << m_max_iter << "\n";
     Print() << pc_name << " agglomeration:        " << m_agglomeration << "\n";
     Print() << pc_name << " consolidation:        " << m_consolidation << "\n";
@@ -239,6 +249,7 @@ void DarwinMLMGPC<T,Ops>::readParameters ()
     pp.query("verbose", m_verbose);
     pp.query("bottom_verbose", m_bottom_verbose);
     pp.query("chi_pairing", m_chi_pairing);
+    pp.query("tau_factor", m_tau_factor);
     pp.query("max_iter", m_max_iter);
     pp.query("agglomeration", m_agglomeration);
     pp.query("consolidation", m_consolidation);
@@ -311,7 +322,7 @@ void DarwinMLMGPC<T,Ops>::Define ( const T& a_U,
         m_poisson[comp]->setDomainBC(bc_lo, bc_hi);
         m_poisson[comp]->setLevelBC(0, nullptr);
         // With an EB, the Poisson solve gets an acoef (set in Update())
-        m_poisson[comp]->setScalars(RT(m_has_eb ? 1.0 : 0.0), RT(1.0));
+        m_poisson[comp]->setScalars(RT((m_has_eb || m_chi_pairing == 3) ? 1.0 : 0.0), RT(1.0));
         m_poisson[comp]->setACoeffs(0, RT(0.0));
         m_poisson[comp]->setBCoeffs(0, RT(1.0));
 
@@ -369,11 +380,16 @@ void DarwinMLMGPC<T,Ops>::Update ()
         "DarwinMLMGPC::Update() called on undefined object" );
 
     m_ops->ComputeScaledMassMatrixCC(m_chi_cc[0], m_chi_cc[1], m_chi_cc[2]);
+    if (m_chi_pairing == 3) {
+        UpdateDirectionalCoefficients();
+        return;
+    }
     // The diagonal block of curl(chi curl(Z)) for component c only holds the
     // chi of the OTHER two directions, e.g. -d_x(chi_yy d_x) - d_y(chi_xx d_y)
     // for Z_z. With a strongly magnetized plasma chi_parallel >> chi_perp, so
     // using chi_cc itself is wrong by that ratio.
-    // 0: chi_cc (original), 1: arithmetic, 2: geometric mean of the other two
+    // 0: chi_cc (original), 1: arithmetic, 2: geometric mean of the other two,
+    // 3: directional, see UpdateDirectionalCoefficients
     if (m_chi_pairing > 0) {
         const int mode = m_chi_pairing;
 #ifdef AMREX_USE_OMP
@@ -575,6 +591,115 @@ void DarwinMLMGPC<T,Ops>::ComputeEBCoefficients ()
         }
         // the mask becomes the penalty added to the Helmholtz acoef
         m_eb_penalty_cc[comp].mult(penalty, 0, 1, 0);
+    }
+}
+
+template <class T, class Ops>
+void DarwinMLMGPC<T,Ops>::UpdateDirectionalCoefficients ()
+{
+    // Component c of curl(chi curl(Z)) has the diagonal block
+    //     -d_a(chi_ee d_a) - d_e(chi_aa d_e),   (c, a, e) cyclic,
+    // i.e. its response to a gradient of Z_c depends on the gradient's direction:
+    // in a strongly magnetized plasma by chi_parallel / chi_perp >> 1. With D_c
+    // the diagonal tensor of these coefficients (and the larger of the two along
+    // c itself, where div(Z) = 0 leaves the choice open), the operator
+    //     nabla^4 - div(D_c grad)
+    // is approximated by the product of two second-order operators
+    //     (-nabla^2 + tau) (-div((1 + D_c/tau) grad))
+    // with a uniform tau. The product exceeds the original by the terms
+    // tau k^2 + k^2 (k.D_c.k)/tau, so tau is taken comparable to the largest k^2 on
+    // the grid, 4 sum(1/dx^2). A uniform tau commutes with the curls; it also
+    // makes the first solve diagonally dominant.
+    BL_PROFILE("DarwinMLMGPC::UpdateDirectionalCoefficients()");
+    using namespace amrex;
+
+    const auto dxi = m_geom.InvCellSizeArray();
+    RT inv_dx2_sum = RT(0.0);
+    for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) { inv_dx2_sum += dxi[idim]*dxi[idim]; }
+    const RT tau = m_tau_factor * RT(4.0) * inv_dx2_sum;
+    const RT reg = m_eb_poisson_reg * inv_dx2_sum;
+
+    if (m_has_eb && !m_eb_coefs_set) {
+        ComputeEBCoefficients();
+        m_eb_coefs_set = true;
+    }
+
+    // chi with one guard layer, to average it to the cell faces
+    Array<MultiFab, 3> chi;
+    for (int d = 0; d < 3; ++d) {
+        chi[d].define(m_grids, m_dmap, 1, 1);
+        chi[d].setVal(0.0);
+        MultiFab::Copy(chi[d], m_chi_cc[d], 0, 0, 1, 0);
+        chi[d].FillBoundary(m_geom.periodicity());
+    }
+
+    // grid direction idim -> vector component
+#if defined(WARPX_DIM_3D)
+    const Array<int, AMREX_SPACEDIM> dir = {0, 1, 2};
+#elif defined(WARPX_DIM_XZ)
+    const Array<int, AMREX_SPACEDIM> dir = {0, 2};
+#else
+    const Array<int, AMREX_SPACEDIM> dir = {AMREX_D_DECL(2, 2, 2)};
+#endif
+
+    for (int comp = 0; comp < 3; ++comp) {
+        const int a = (comp + 1) % 3;
+        const int e = (comp + 2) % 3;
+        Array<MultiFab, AMREX_SPACEDIM> bcoef;
+        for (int idim = 0; idim < AMREX_SPACEDIM; ++idim) {
+            const IntVect sh = IntVect::TheDimensionVector(idim);
+            bcoef[idim].define(amrex::convert(m_grids, sh), m_dmap, 1, 0);
+            if (m_has_eb) {
+                MultiFab::Copy(bcoef[idim], m_eb_bcoef[comp][idim], 0, 0, 1, 0);
+            } else {
+                bcoef[idim].setVal(1.0);
+            }
+            // the chi seen by a gradient along idim: the third direction's, or
+            // the larger of the other two for the gradient along comp itself
+            const int m1 = (dir[idim] == a) ? e : a;
+            const int m2 = (dir[idim] == e) ? a : e;
+            const int lo = m_geom.Domain().smallEnd(idim);
+            const int hi = m_geom.Domain().bigEnd(idim);
+            const bool periodic = m_geom.isPeriodic(idim);
+#ifdef AMREX_USE_OMP
+#pragma omp parallel if (amrex::Gpu::notInLaunchRegion())
+#endif
+            for (MFIter mfi(bcoef[idim], TilingIfNotGPU()); mfi.isValid(); ++mfi)
+            {
+                const Box& tbx = mfi.tilebox();
+                Array4<Real> const& bc = bcoef[idim].array(mfi);
+                Array4<const Real> const& c1 = chi[m1].const_array(mfi);
+                Array4<const Real> const& c2 = chi[m2].const_array(mfi);
+                ParallelFor(tbx, [=] AMREX_GPU_DEVICE (int i, int j, int k)
+                {
+                    // the cells on both sides of the face; at a domain wall, the inner one twice
+                    IntVect up(AMREX_D_DECL(i,j,k));
+                    IntVect dn = up - sh;
+                    if (!periodic) {
+                        up[idim] = amrex::min(up[idim], hi);
+                        dn[idim] = amrex::max(dn[idim], lo);
+                    }
+                    const Real d_up = amrex::max(c1(up), c2(up), Real(0.0));
+                    const Real d_dn = amrex::max(c1(dn), c2(dn), Real(0.0));
+                    bc(i,j,k) *= Real(1.0) + Real(0.5)*(d_up + d_dn)/tau;
+                });
+            }
+        }
+        m_helmholtz[comp]->setBCoeffs(0, amrex::GetArrOfConstPtrs(bcoef));
+
+        // First solve: tau, plus the penalty on the masked faces. Second solve: no plasma
+        // response in acoef, only the penalty and the regularization of its
+        // null space (all of its boundaries can be Neumann or periodic).
+        MultiFab acoef(m_grids, m_dmap, 1, 0);
+        acoef.setVal(tau);
+        if (m_has_eb) {
+            MultiFab::Add(acoef, m_eb_penalty_cc[comp], 0, 0, 1, 0);
+            m_poisson[comp]->setBCoeffs(0, amrex::GetArrOfConstPtrs(m_eb_bcoef[comp]));
+        }
+        m_poisson[comp]->setACoeffs(0, acoef);
+        acoef.setVal(reg);
+        if (m_has_eb) { MultiFab::Add(acoef, m_eb_penalty_cc[comp], 0, 0, 1, 0); }
+        m_helmholtz[comp]->setACoeffs(0, acoef);
     }
 }
 

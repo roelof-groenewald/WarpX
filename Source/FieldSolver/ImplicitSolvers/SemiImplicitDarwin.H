@@ -273,6 +273,15 @@ private:
     amrex::Real m_graddiv_alpha = 0.0;
 
     /**
+     * \brief Number of time steps per magnetoinductive solve
+     *  (implicit_evolve.inductive_solve_interval). On the other steps the
+     *  particles only see the electrostatic field and the B-field of the last
+     *  solve. The solve then finds the change of A over the whole interval, and
+     *  the particles receive its full impulse, -q dA, in the step of the solve.
+     */
+    int m_inductive_solve_interval = 1;
+
+    /**
      * \brief Cell-centered scratch holding div(Z) in AddGradDivZTerm()
      */
     amrex::MultiFab m_divZ;

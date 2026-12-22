@@ -505,6 +505,16 @@ Overall simulation parameters
         without changing the exact solution of the linear system beyond the solver tolerance (Cartesian geometries
         only; ``0`` disables the term).
 
+      - **Subcycling of the magnetoinductive solve:**
+        ``implicit_evolve.inductive_solve_interval`` (``int``, default: ``1``) is the number of time steps per
+        magnetoinductive solve. On the other steps the particles are pushed with the electrostatic field and
+        the magnetic field of the last solve. Each solve finds the change of the vector potential over the whole
+        interval, and the particles receive its full impulse in that step, so that the exchange of energy
+        between particles and magnetic field stays balanced to the tolerance of the linear solve.
+        The interval should resolve the ion gyromotion, and be odd where the electron gyrofrequency times the time
+        step is large: the Boris push then turns the velocity by almost half a turn per step, and an even
+        interval can make successive kicks add up.
+
       - **Linear (GMRES) solver options:**
         The magnetoinductive solve uses the AMReX GMRES linear solver, whose parameters are set with the
         ``amrex_gmres`` prefix:

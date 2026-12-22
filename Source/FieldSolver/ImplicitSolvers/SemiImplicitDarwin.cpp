@@ -186,6 +186,22 @@ void SemiImplicitDarwin::Define ( WarpX*  a_WarpX, bool from_restart)
         m_graddiv_factor == 0.0_rt,
         "implicit_evolve.graddiv_factor is only supported in Cartesian geometries");
 #endif
+
+    // Number of steps per magnetoinductive solve (see OneStep)
+    utils::parser::queryWithParser(
+        pp_implicit_evolve, "inductive_solve_interval", m_inductive_solve_interval);
+    WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
+        m_inductive_solve_interval >= 1,
+        "implicit_evolve.inductive_solve_interval must be at least 1");
+    if (m_inductive_solve_interval % 2 == 0) {
+        // For omega_c dt >> 1 the Boris rotation is close to 180 degrees per
+        // step, so that kicks an even number of steps apart add up in phase.
+        ablastr::warn_manager::WMRecordWarning("ImplicitSolver",
+            "implicit_evolve.inductive_solve_interval is even: where the gyrofrequency "
+            "times dt is large, successive inductive kicks can then add up in phase. "
+            "An odd number avoids this.");
+    }
+
     if (m_graddiv_factor > 0.0_rt) {
         // div(Z) of the B-staggered Z is cell-centered. One guard layer, so
         // that its gradient can be taken without a boundary fill.
@@ -266,6 +282,7 @@ void SemiImplicitDarwin::PrintParameters () const
     amrex::Print()     << "Linear solver (" << linsol_name << ") preconditioner:     " << amrex::getEnumNameString(m_pc_type) << "\n";
     amrex::Print()     << "Magnetostatic particle shape:                  " << m_magnetostatic_particle_shape << "\n";
     amrex::Print()     << "Grad-div penalty factor:                       " << m_graddiv_factor << "\n";
+    amrex::Print()     << "Time steps per magnetoinductive solve:         " << m_inductive_solve_interval << "\n";
     if (m_linear_function) { m_linear_function->printParameters(); }
     amrex::Print() << "-----------------------------------------------------------\n\n";
 }
@@ -288,6 +305,17 @@ int SemiImplicitDarwin::OneStep ( amrex::Real  start_time,
 
     // Fields have E^{n} (from phi^n only), B^{n-1/2}
     // Particles have u^{n-1/2} and x^{n}.
+    //
+    // With inductive_solve_interval = N > 1, the magnetoinductive equation is only
+    // solved every N steps. The equation does not contain the time between solves:
+    // curl(curl(A_new + A_old))/2 = mu_0 J^n, where J^n includes the response to the
+    // impulse -q dA. Taking A_old and A_new N steps apart, centered on t^n, therefore
+    // leaves the solve and the push below unchanged, including the exact balance
+    // -dA.J^n = -d(B^2/2 mu_0). E = -dA/dt then is N times the mean inductive field.
+    // The B-field found is centered between this solve and the next, and is held
+    // constant in between. The phase follows the absolute step number, so that a
+    // restart continues the same sequence.
+    bool const solve_inductive = (a_step % m_inductive_solve_interval == 0);
 
     // The electrostatic solve at the end of the previous step only sets E in the
     // valid cells, so exchange guard cells now (this happens in
@@ -296,7 +324,7 @@ int SemiImplicitDarwin::OneStep ( amrex::Real  start_time,
 
     // Save u and x at the start of the time step
     // TODO: only save u since we don't need to keep x
-    m_WarpX->SaveParticlesAtImplicitStepStart();
+    if (solve_inductive) { m_WarpX->SaveParticlesAtImplicitStepStart(); }
 
     // Push particle velocities with E_fp (which currently just contains -grad(phi) since
     // the E-field was cleared during the last Poisson solve). E is gathered with the
@@ -318,6 +346,12 @@ int SemiImplicitDarwin::OneStep ( amrex::Real  start_time,
             FieldGatherOrders{/*e_shape=*/WarpX::nox, /*e_galerkin=*/m_predictor_use_galerkin,
                               /*b_shape=*/m_magnetostatic_particle_shape}
         );
+    }
+
+    // Without an inductive solve the velocities are already final, and B is unchanged
+    if (!solve_inductive) {
+        m_WarpX->GetPartContainer().PushX(m_dt);
+        return 0;
     }
 
     // Prepare current deposition: the velocities are time centered with

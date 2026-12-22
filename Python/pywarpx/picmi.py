@@ -2195,11 +2195,20 @@ class SemiImplicitDarwinEvolveScheme(EvolveSchemeBase):
         "is this factor times the domain-mean plasma susceptibility. Defaults to 0 (disabled).",
     )
 
+    inductive_solve_interval: int | None = Field(
+        default=None,
+        description="Number of time steps per magnetoinductive solve. On the other steps the "
+        "particles are pushed with the electrostatic field and the magnetic field of the last "
+        "solve only. Should be odd if the electron gyrofrequency times the time step is large. "
+        "Defaults to 1.",
+    )
+
     def solver_scheme_initialize_inputs(self):
         pywarpx.algo.evolve_scheme = "semi_implicit_darwin"
         implicit_evolve = pywarpx.warpx.get_bucket("implicit_evolve")
         implicit_evolve.magnetostatic_particle_shape = self.magnetostatic_particle_shape
         implicit_evolve.graddiv_factor = self.graddiv_factor
+        implicit_evolve.inductive_solve_interval = self.inductive_solve_interval
         self.linear_solver.linear_solver_initialize_inputs()
 
 

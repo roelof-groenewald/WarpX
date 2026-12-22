@@ -291,9 +291,9 @@ WarpX::InitFromCheckpoint ()
                 } else {
                     diag.InitData(*mypc);
                 }
-            } else {
-                multi_diags->GetDiag(idiag).InitData(*mypc);
             }
+            // The other diagnostics are initialized at the end of this function: they may
+            // need fields that the implicit solver allocates (e.g. dA_fp of the Darwin solver)
         }
 
         // Older checkpoints end here; retain the configured seed for those.
@@ -459,6 +459,12 @@ WarpX::InitFromCheckpoint ()
     if (m_implicit_solver) {
         m_implicit_solver->Define(this, /*from_restart=*/true);
         m_implicit_solver->CreateParticleAttributes();
+    }
+
+    for (int idiag = 0; idiag < multi_diags->GetTotalDiags(); ++idiag) {
+        if (multi_diags->diagstypes(idiag) != DiagTypes::BackTransformed) {
+            multi_diags->GetDiag(idiag).InitData(*mypc);
+        }
     }
 
 }

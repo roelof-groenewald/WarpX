@@ -119,6 +119,11 @@ public:
     }
     [[nodiscard]] bool supportNSolve () const override { return false; }
 
+    //! Lets amrex::MLMG run without waiting for the GPU after every kernel: the
+    //! functions here do not read GPU results on the host or make temporaries.
+    //! AMReX's own operators return true for their exact class only.
+    [[nodiscard]] bool supportsNoGpuSync () const override { return true; }
+
 private:
 
     //! The a coefficient of the base class is not used, but setting it makes

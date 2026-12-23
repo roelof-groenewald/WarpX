@@ -230,7 +230,6 @@ void SemiImplicitDarwin::Define ( WarpX*  a_WarpX, bool from_restart)
     pp_l.query("relative_tolerance",  m_linsol_rtol);
     pp_l.query("max_iterations",      m_linsol_maxits);
     pp_l.query("pc_type",             m_pc_type);
-    pp_l.query("batched",             m_linsol_batched);
     WARPX_ALWAYS_ASSERT_WITH_MESSAGE(
         m_pc_type == PreconditionerType::none ||
         m_pc_type == PreconditionerType::pc_darwin_mlmg,
@@ -243,11 +242,7 @@ void SemiImplicitDarwin::Define ( WarpX*  a_WarpX, bool from_restart)
 
     // Define the linear solver
     if (m_linear_solver_type == LinearSolverType::amrex_gmres) {
-        if (m_linsol_batched) {
-            m_linear_solver = std::make_unique<BatchedGMRES<WarpXSolverVec,DarwinLinearFieldOperator>>();
-        } else {
-            m_linear_solver = std::make_unique<AMReXGMRES<WarpXSolverVec,DarwinLinearFieldOperator>>();
-        }
+        m_linear_solver = std::make_unique<AMReXGMRES<WarpXSolverVec,DarwinLinearFieldOperator>>();
     }
     else {
         amrex::Abort("Darwin linear solver: unknown type");
@@ -278,7 +273,6 @@ void SemiImplicitDarwin::PrintParameters () const
     amrex::Print()     << "Linear solver (" << linsol_name << ") max iterations:     " << m_linsol_maxits << "\n";
     amrex::Print()     << "Linear solver (" << linsol_name << ") relative tolerance: " << m_linsol_rtol << "\n";
     amrex::Print()     << "Linear solver (" << linsol_name << ") absolute tolerance: " << m_linsol_atol << "\n";
-    amrex::Print()     << "Linear solver (" << linsol_name << ") batched:            " << (m_linsol_batched?"true":"false") << "\n";
     amrex::Print()     << "Linear solver (" << linsol_name << ") preconditioner:     " << amrex::getEnumNameString(m_pc_type) << "\n";
     amrex::Print()     << "Magnetostatic particle shape:                  " << m_magnetostatic_particle_shape << "\n";
     amrex::Print()     << "Grad-div penalty factor:                       " << m_graddiv_factor << "\n";

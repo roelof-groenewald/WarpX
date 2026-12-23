@@ -772,6 +772,21 @@ void SemiImplicitDarwin::ComputeInductiveEfromdA ( int astep )
                                dAfield[lev][ii]->nGrowVect());
     }
 
+    // The particles receive the impulse of the whole solve interval in this step, so E
+    // above uses the full dA. From here on dA_fp is only read by the diagnostics, which
+    // recover the inductive E-field as -dA_fp/dt until the next solve: leave the mean
+    // change per time step in it, so that they output the mean inductive E-field.
+    if (m_inductive_solve_interval > 1) {
+        // dA -> dA / interval, written as dA + (1/interval - 1) dA because
+        // MultiFab::mult does not take a number of guard cells per direction
+        const auto scale = 1.0_rt / static_cast<amrex::Real>(m_inductive_solve_interval);
+        for (int ii = 0; ii < 3; ii++)
+        {
+            amrex::MultiFab::Saxpy(*dAfield[lev][ii], scale - 1.0_rt, *dAfield[lev][ii], 0, 0, 1,
+                                   dAfield[lev][ii]->nGrowVect());
+        }
+    }
+
     // Apply E-field boundary
     m_WarpX->ApplyEfieldBoundary(0, PatchType::fine, astep*m_dt);
     m_WarpX->FillBoundaryE(m_WarpX->getngEB(), true);

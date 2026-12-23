@@ -96,7 +96,7 @@ namespace warpx::fields
         ECTRhofield,
         Venl,
         global_debye_length,
-        dA_fp,   /**< Used by the Darwin solver; the change in vector potential over one step */
+        dA_fp,   /**< Used by the Darwin solver; the change in vector potential per time step (the mean over the solve interval) */
         effective_potential_sigma,  /**< Only used with effective potential ES solver. Stores the Poisson equation dressing */
         dielectric_epsilon,  /**< Relative permittivity of the dielectric materials (cell-centered) */
         dielectric_signed_distance,  /**< Signed distance to the nearest dielectric material (nodal) */
